@@ -43,6 +43,7 @@ if (ENABLE_METAL)
         video_core/metal/t2_texture_formats.cpp
         video_core/metal/t3_transfer.cpp
         video_core/metal/t4_shader_compile.cpp
+        video_core/metal/t5_lighting_fx.cpp
         video_core/metal/t5_pipeline.cpp
         video_core/metal/t5_raster_core.cpp
         video_core/metal/t5_texturing.cpp

@@ -135,8 +135,16 @@ Phase 0, second batch (done):
   dumps the oracle images: use it to review new scenarios (all T5/T6 scenarios were reviewed
   this way).
 
+- T5 texturing/TEV (`t5_texturing.cpp`, tag `[t5tex]`, agent E): nearest sampling of all 14
+  formats, wrap modes/border, units 1-2, projective and cube textures vs the software
+  rasterizer; bilinear and mipmaps vs a CPU model (the software rasterizer does not filter),
+  itself validated by a `[t0]` case; TEV ops one by one and 512 random 6-stage configs.
+- T5 lighting/fog/proctex/shadow (`t5_lighting_fx.cpp`, tags `[t5light]`, `[t5fog]`,
+  `[t5proctex]`, `[t5shadow]`, agent F). Gas mode is not covered (no software reference).
+- Tolerances of TEV/lighting/proctex are starting values; measure on the first implementation
+  and adjust (with a comment) where float GPU math legitimately differs.
+
 Still to be written by the main session before the corresponding phase starts:
-- T5 texturing/TEV (agent E) and lighting/fog/proctex/shadow (agent F): before those agents.
 - T8 (CiTrace extension + replay): phase 4.
 
 Transfer acceleration expectations in T3 follow the Vulkan backend's behaviour as read from
