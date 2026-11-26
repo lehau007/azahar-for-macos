@@ -716,7 +716,7 @@ TEST_CASE("Switching render targets between draws", "[metal][t5][t5core]") {
                              PixelRect(b, 0, 0, 30, 30, {1.f, 1.f, 1.f, 1.f}, -0.75f), depth_on);
     };
     const auto result = RunBoth(scenario, regions, 9);
-    CHECK(result.software == result.metal);
+    CHECK_BYTES_EQUAL(result.software, result.metal);
     if (result.software != result.metal) {
         DumpImages(CurrentTestName() + "_a",
                    DecodeColorBuffer(result.software[0], a.width, a.height,
@@ -790,7 +790,7 @@ TEST_CASE("Rendering after a CPU write to the framebuffer", "[metal][t5][t5core]
                              PixelRect(fb, 16, 16, 48, 48, {0.f, 1.f, 0.f, 1.f}));
     };
     const auto result = RunBoth(scenario, regions, 12);
-    CHECK(result.software == result.metal);
+    CHECK_BYTES_EQUAL(result.software, result.metal);
     if (result.software != result.metal) {
         DumpImages(CurrentTestName(),
                    DecodeColorBuffer(result.software[0], fb.width, fb.height,

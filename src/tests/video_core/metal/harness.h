@@ -424,6 +424,22 @@ void CheckFramebufferScenario(std::string_view name, const FramebufferSetup& fb,
                               const Scenario& scenario, const Tolerance& color_tolerance,
                               const Tolerance* depth_tolerance = nullptr, u64 vram_seed = 1);
 
+/// "N of M bytes differ, first at offset X" (or "identical"). Used instead of letting Catch2
+/// stringify large buffers, which is slow and can crash.
+std::string DescribeByteDiff(std::span<const u8> a, std::span<const u8> b);
+std::string DescribeByteDiff(const std::vector<std::vector<u8>>& a,
+                             const std::vector<std::vector<u8>>& b);
+
+/// Byte-exact comparison of two buffers (or lists of buffers) with a compact failure message.
+#define CHECK_BYTES_EQUAL(a, b)                                                                    \
+    do {                                                                                           \
+        const auto& bytes_a_ = (a);                                                                \
+        const auto& bytes_b_ = (b);                                                                \
+        const bool bytes_equal_ = bytes_a_ == bytes_b_;                                            \
+        INFO(::MetalTest::DescribeByteDiff(bytes_a_, bytes_b_));                                   \
+        CHECK(bytes_equal_);                                                                       \
+    } while (false)
+
 /// Maps the PICA framebuffer formats to VideoCore pixel formats.
 VideoCore::PixelFormat ToPixelFormat(Pica::FramebufferRegs::ColorFormat format);
 VideoCore::PixelFormat ToPixelFormat(Pica::FramebufferRegs::DepthFormat format);

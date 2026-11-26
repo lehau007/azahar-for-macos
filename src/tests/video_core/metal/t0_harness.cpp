@@ -34,7 +34,7 @@ TEST_CASE("Software backend is deterministic", "[metal][t0]") {
         });
     };
     const auto result = RunSoftwareTwice(scenario, regions);
-    CHECK(result.software == result.metal);
+    CHECK_BYTES_EQUAL(result.software, result.metal);
 }
 
 TEST_CASE("Software full screen quad fills every pixel", "[metal][t0]") {
@@ -173,7 +173,7 @@ Image SoftwarePipelineDraw(const FramebufferSetup& fb, const VertexShaderBinary&
         DrawVertexArrays(env, writer, shader, draw, DefaultOutputMaps(draw.num_attributes));
     };
     const auto result = RunSoftwareTwice(scenario, regions);
-    CHECK(result.software == result.metal);
+    CHECK_BYTES_EQUAL(result.software, result.metal);
     return DecodeColorBuffer(result.software[0], fb.width, fb.height,
                              VideoCore::PixelFormat::RGBA8);
 }

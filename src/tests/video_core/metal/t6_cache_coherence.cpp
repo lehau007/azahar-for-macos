@@ -67,7 +67,7 @@ void CheckRegionsEqual(const DualResult& result, std::span<const Region> regions
                        std::span<const FramebufferSetup> fbs, std::string_view variant = "") {
     for (std::size_t i = 0; i < regions.size(); ++i) {
         INFO("region " << i);
-        CHECK(result.software[i] == result.metal[i]);
+        CHECK_BYTES_EQUAL(result.software[i], result.metal[i]);
         if ((OracleOnly() || result.software[i] != result.metal[i]) && i < fbs.size()) {
             const auto& fb = fbs[i];
             const auto format = ToPixelFormat(fb.color_format);
@@ -180,7 +180,7 @@ TEST_CASE("Partial flush exposes only rendered data in the flushed range", "[met
     // The flushed range must hold the rendered data.
     CHECK(std::equal(sw.begin() + offset, sw.begin() + offset + size, mtl.begin() + offset));
     // After the final flush everything matches.
-    CHECK(result.software[0] == result.metal[0]);
+    CHECK_BYTES_EQUAL(result.software[0], result.metal[0]);
 }
 
 TEST_CASE("CPU writes into the depth buffer between draws", "[metal][t6]") {

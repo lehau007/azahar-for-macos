@@ -38,7 +38,9 @@ u32 ConversionTolerance(GpuFormat format) {
     switch (format) {
     case GpuFormat::RGB565:
     case GpuFormat::RGB5A1:
-        return 8; // 5-bit channels (6-bit green is finer)
+        // 5-bit channels (6-bit green is finer). Reviewer: adjacent 5-bit codes expand to 8-bit
+        // values 8 or 9 apart (255 / 31 = 8.2), so one step is up to 9, not 8.
+        return 9;
     case GpuFormat::RGBA4:
         return 17;
     default:
@@ -162,7 +164,7 @@ TEST_CASE("Memory fill matches the software blitter", "[metal][t3]") {
     };
     const auto result = RunBoth(scenario, regions);
     CHECK(metal_accelerated);
-    CHECK(result.software[0] == result.metal[0]);
+    CHECK_BYTES_EQUAL(result.software[0], result.metal[0]);
 }
 
 TEST_CASE("Memory fill over a cached framebuffer clears it", "[metal][t3]") {
@@ -185,7 +187,7 @@ TEST_CASE("Memory fill over a cached framebuffer clears it", "[metal][t3]") {
         backend.CacheSurface(params, true);
     };
     const auto result = RunBoth(scenario, regions, 12, res_scale);
-    CHECK(result.software[0] == result.metal[0]);
+    CHECK_BYTES_EQUAL(result.software[0], result.metal[0]);
 }
 
 TEST_CASE("Partial memory fill inside a cached framebuffer", "[metal][t3]") {
@@ -200,7 +202,7 @@ TEST_CASE("Partial memory fill inside a cached framebuffer", "[metal][t3]") {
         backend.CacheSurface(params, true);
     };
     const auto result = RunBoth(scenario, regions, 13);
-    CHECK(result.software[0] == result.metal[0]);
+    CHECK_BYTES_EQUAL(result.software[0], result.metal[0]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -287,7 +289,7 @@ TEST_CASE("Texture copy of a cached surface", "[metal][t3]") {
     };
     const auto result = RunBoth(scenario, regions, 14, res_scale);
     CHECK(metal_accelerated);
-    CHECK(result.software[0] == result.metal[0]);
+    CHECK_BYTES_EQUAL(result.software[0], result.metal[0]);
 }
 
 TEST_CASE("Texture copy of a sub-rectangle with gaps", "[metal][t3]") {
@@ -322,5 +324,5 @@ TEST_CASE("Texture copy of a sub-rectangle with gaps", "[metal][t3]") {
     };
     const auto result = RunBoth(scenario, regions, 15);
     CHECK(metal_accelerated);
-    CHECK(result.software[0] == result.metal[0]);
+    CHECK_BYTES_EQUAL(result.software[0], result.metal[0]);
 }

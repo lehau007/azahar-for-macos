@@ -1095,6 +1095,38 @@ void CheckFramebufferScenario(std::string_view name, const FramebufferSetup& fb,
     }
 }
 
+std::string DescribeByteDiff(std::span<const u8> a, std::span<const u8> b) {
+    if (a.size() != b.size()) {
+        return fmt::format("sizes differ: {} vs {}", a.size(), b.size());
+    }
+    std::size_t count = 0;
+    std::size_t first = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) {
+            if (count++ == 0) {
+                first = i;
+            }
+        }
+    }
+    if (count == 0) {
+        return "identical";
+    }
+    return fmt::format("{} of {} bytes differ, first at offset 0x{:X} ({:02X} vs {:02X})", count,
+                       a.size(), first, a[first], b[first]);
+}
+
+std::string DescribeByteDiff(const std::vector<std::vector<u8>>& a,
+                             const std::vector<std::vector<u8>>& b) {
+    if (a.size() != b.size()) {
+        return fmt::format("region counts differ: {} vs {}", a.size(), b.size());
+    }
+    std::string out;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        out += fmt::format("region {}: {}; ", i, DescribeByteDiff(a[i], b[i]));
+    }
+    return out;
+}
+
 std::string CurrentTestName() {
     std::string name = Catch::getResultCapture().getCurrentTestName();
     for (char& c : name) {
