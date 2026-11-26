@@ -45,6 +45,7 @@ if (ENABLE_METAL)
         video_core/metal/t4_shader_compile.cpp
         video_core/metal/t5_pipeline.cpp
         video_core/metal/t5_raster_core.cpp
+        video_core/metal/t5_texturing.cpp
         video_core/metal/t6_cache_coherence.cpp
         video_core/metal/t7_present.cpp
     )
