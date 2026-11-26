@@ -5,6 +5,8 @@
 #pragma once
 
 #include <array>
+#include <memory>
+#include <string_view>
 #include <span>
 #include <fmt/format.h>
 #include "common/vector_math.h"
@@ -13,6 +15,7 @@
 #include "video_core/rasterizer_cache/surface_base.h"
 #include "video_core/renderer_metal/mtl_common.h"
 #include "video_core/renderer_metal/mtl_stream_buffer.h"
+#include "video_core/renderer_metal/pica_to_mtl.h"
 
 namespace VideoCore {
 struct Material;
@@ -84,12 +87,27 @@ public:
     /// True if uploads/downloads of this surface need a format conversion on the CPU or GPU.
     [[nodiscard]] bool NeedsConversion(const Surface& surface) const;
 
+    /// Host format of a PICA pixel format on this device.
+    [[nodiscard]] PicaToMTL::FormatInfo GetFormatInfo(VideoCore::PixelFormat format) const;
+
+    [[nodiscard]] BlitHelper& GetBlitHelper() noexcept {
+        return *blit_helper;
+    }
+
+private:
+    /// Creates a private-storage texture.
+    [[nodiscard]] Ref<MTL::Texture> CreateTexture(u32 width, u32 height, u32 levels,
+                                                  VideoCore::TextureType type,
+                                                  MTL::PixelFormat format, u8 samples,
+                                                  std::string_view label) const;
+
 private:
     const Instance& instance;
     Scheduler& scheduler;
     std::unique_ptr<BlitHelper> blit_helper;
     StreamBuffer upload_buffer;
     StreamBuffer download_buffer;
+    bool packed16_supported{};
 };
 
 class Surface : public VideoCore::SurfaceBase {
@@ -129,8 +147,19 @@ public:
 
     [[nodiscard]] u32 GetInternalBytesPerPixel() const;
 
+private:
+    /// Allocates the base (and scaled / multisampled) textures.
+    void CreateTextures();
+
+    /// Nearest blit between the base and the scaled texture.
+    void BlitScale(const VideoCore::TextureBlit& blit, bool up_scale);
+
+    /// Number of array slices of the textures (6 for cube maps).
+    [[nodiscard]] u32 Layers() const noexcept;
+
 public:
     TextureRuntime* runtime;
+    PicaToMTL::FormatInfo info{};
     std::array<Ref<MTL::Texture>, Type::Num> textures{};
     Type current{};
     Ref<MTL::Texture> depth_view;
