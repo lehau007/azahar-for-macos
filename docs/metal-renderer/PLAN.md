@@ -150,3 +150,17 @@ Still to be written by the main session before the corresponding phase starts:
 Transfer acceleration expectations in T3 follow the Vulkan backend's behaviour as read from
 `rasterizer_cache.h`. If an agent finds a case where acceleration is impossible by design, it
 reports it instead of working around the assertion.
+
+Phases 1-2 (done, merged and independently re-verified, including under the Metal validation
+layer):
+- A: instance, scheduler, stream buffer (T1).
+- C: SPIR-V -> MSL via SPIRV-Cross, pipeline cache (T4). Binding mapping in `ShaderBinding`;
+  Metal needs a y-flipped viewport and fan -> list conversion; CopyInverted generated as
+  `1 - color` for Metal only.
+- B: texture runtime and blit helper (T2, T3). MSAA resolve is not implemented; reinterpretation
+  is not covered by T2/T3.
+- Test fixes found by the agents: `CHECK_BYTES_EQUAL` (Catch2 crashed stringifying large
+  buffers), T3 5-bit tolerance 9, T1 encoder identity test retains the first encoder.
+
+Phase 3 (in progress): D (draw path: T5 core/pipe, T6 non-texture) and G (presenter: T7,
+`AccelerateDisplay` in `mtl_rasterizer_display.cpp`) in parallel; then E and F.
