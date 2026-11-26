@@ -47,7 +47,19 @@ public:
     }
 
     void NotifySurfaceChanged(bool second) override;
+
+    /// PresentFrame() followed by RendererBase::EndFrame().
     void SwapBuffers() override;
+
+    /// Everything SwapBuffers() does except the frame bookkeeping in EndFrame() (which needs a
+    /// powered-on System): latch the LCD framebuffers (PrepareRendertarget equivalent), service
+    /// a pending screenshot request synchronously (the callback has been invoked when this
+    /// returns), and present to the CAMetalLayer when there is one. Called directly by tests.
+    ///
+    /// Screenshot contract (same as the Vulkan backend): settings.screenshot_bits receives
+    /// layout.width * layout.height pixels, 4 bytes each in B, G, R, A order, row 0 = top of
+    /// the layout; the callback argument is false (rows are not flipped).
+    void PresentFrame();
     void TryPresent(int timeout_ms, bool is_secondary) override {}
 
 private:

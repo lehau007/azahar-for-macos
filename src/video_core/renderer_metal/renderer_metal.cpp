@@ -26,6 +26,11 @@ RendererMetal::~RendererMetal() = default;
 
 void RendererMetal::NotifySurfaceChanged(bool) {}
 
-void RendererMetal::SwapBuffers() {}
+void RendererMetal::SwapBuffers() {
+    PresentFrame();
+    EndFrame();
+}
+
+void RendererMetal::PresentFrame() {}
 
 } // namespace Metal

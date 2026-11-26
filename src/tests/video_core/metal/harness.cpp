@@ -14,6 +14,7 @@
 #include "common/color.h"
 #include <fmt/format.h>
 #include <lodepng.h>
+#include <nihstro/inline_assembly.h>
 
 #include "tests/video_core/metal/harness.h"
 
@@ -336,6 +337,33 @@ void RegWriter::UploadProcTexLut(u32 table, std::span<const u32> entries) {
     staged = pica.regs.internal;
 }
 
+void RegWriter::UploadVertexShader(std::span<const u32> program, std::span<const u32> swizzle) {
+    staged.vs.program.offset = 0;
+    staged.vs.swizzle_patterns.offset = 0;
+    Commit();
+    WriteRepeated(PICA_REG_INDEX(vs.program.set_word[0]), program);
+    WriteRepeated(PICA_REG_INDEX(vs.swizzle_patterns.set_word[0]), swizzle);
+    Submit();
+    staged = pica.regs.internal;
+}
+
+void RegWriter::UploadVertexUniforms(u32 first_index, std::span<const Common::Vec4f> values) {
+    staged.vs.uniform_setup.index.Assign(first_index);
+    staged.vs.uniform_setup.format.Assign(decltype(staged.vs.uniform_setup)::Format::Float32);
+    Commit();
+    // Float32 uniforms are written as w, z, y, x.
+    std::vector<u32> words;
+    for (const auto& v : values) {
+        words.push_back(std::bit_cast<u32>(v.w));
+        words.push_back(std::bit_cast<u32>(v.z));
+        words.push_back(std::bit_cast<u32>(v.y));
+        words.push_back(std::bit_cast<u32>(v.x));
+    }
+    WriteRepeated(PICA_REG_INDEX(vs.uniform_setup.set_value[0]), words);
+    Submit();
+    staged = pica.regs.internal;
+}
+
 void RegWriter::Raw(u32 id, u32 value) {
     Write(id, value);
     Submit();
@@ -468,6 +496,237 @@ std::vector<Pica::OutputVertex> FullScreenQuad(Common::Vec4f color, float z) {
     const auto c = MakeVertex(1.f, 1.f, z, color, {1.f, 1.f});
     const auto d = MakeVertex(-1.f, 1.f, z, color, {0.f, 1.f});
     return {a, b, c, a, c, d};
+}
+
+void SetupTexture0(Pica::RegsInternal& regs, PAddr addr, u32 width, u32 height,
+                   Pica::TexturingRegs::TextureFormat format) {
+    using Pica::TexturingRegs;
+    using Config = TexturingRegs::TextureConfig;
+    auto& tex = regs.texturing;
+    tex.main_config.texture0_enable.Assign(1);
+    tex.texture0.type.Assign(Config::Texture2D);
+    tex.texture0.address.Assign(addr / 8);
+    tex.texture0.width.Assign(width);
+    tex.texture0.height.Assign(height);
+    tex.texture0.mag_filter.Assign(Config::Nearest);
+    tex.texture0.min_filter.Assign(Config::Nearest);
+    tex.texture0.mip_filter.Assign(Config::Nearest);
+    tex.texture0.wrap_s.Assign(Config::ClampToEdge);
+    tex.texture0.wrap_t.Assign(Config::ClampToEdge);
+    tex.texture0.lod.max_level.Assign(0);
+    tex.texture0.lod.min_level.Assign(0);
+    tex.texture0.lod.bias.Assign(0);
+    tex.texture0_format.Assign(format);
+    using Source = TexturingRegs::TevStageConfig::Source;
+    tex.tev_stage0.color_source1.Assign(Source::Texture0);
+    tex.tev_stage0.alpha_source1.Assign(Source::Texture0);
+}
+
+void DrawWithDefaultState(EmuEnv& env, Backend& backend, const FramebufferSetup& fb,
+                          std::span<const Pica::OutputVertex> vertices, const StateTweak& tweak) {
+    RegWriter writer{env};
+    SetupDefaultState(writer.Regs(), fb);
+    if (tweak) {
+        tweak(writer.Regs());
+    }
+    writer.Commit();
+    backend.DrawTriangles(vertices);
+}
+
+std::vector<Pica::OutputVertex> PixelRect(const FramebufferSetup& fb, u32 x0, u32 y0, u32 x1,
+                                          u32 y1, Common::Vec4f color, float z) {
+    const auto nx = [&](u32 x) { return static_cast<float>(x) / fb.width * 2.f - 1.f; };
+    const auto ny = [&](u32 y) { return static_cast<float>(y) / fb.height * 2.f - 1.f; };
+    const auto a = MakeVertex(nx(x0), ny(y0), z, color, {0.f, 0.f});
+    const auto b = MakeVertex(nx(x1), ny(y0), z, color, {1.f, 0.f});
+    const auto c = MakeVertex(nx(x1), ny(y1), z, color, {1.f, 1.f});
+    const auto d = MakeVertex(nx(x0), ny(y1), z, color, {0.f, 1.f});
+    return {a, b, c, a, c, d};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Full PICA pipeline draws
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// Scratch area in FCRAM for vertex and index data.
+constexpr PAddr VERTEX_DATA_PADDR = Memory::FCRAM_PADDR + 0x07000000;
+
+VertexShaderBinary Assemble(std::initializer_list<nihstro::InlineAsm> code) {
+    const auto shbin = nihstro::InlineAsm::CompileToRawBinary(code);
+    VertexShaderBinary binary;
+    for (const auto& instr : shbin.program) {
+        binary.program.push_back(instr.hex);
+    }
+    for (const auto& pattern : shbin.swizzle_table) {
+        binary.swizzle.push_back(pattern.hex);
+    }
+    return binary;
+}
+
+} // Anonymous namespace
+
+VertexShaderBinary PassthroughVertexShader(u32 num_attributes) {
+    using nihstro::DestRegister;
+    using nihstro::OpCode;
+    using nihstro::SourceRegister;
+    REQUIRE(num_attributes >= 1);
+    REQUIRE(num_attributes <= 4);
+    const auto mov = [](u32 i) -> nihstro::InlineAsm {
+        return {OpCode::Id::MOV, DestRegister::MakeOutput(i), SourceRegister::MakeInput(i)};
+    };
+    switch (num_attributes) {
+    case 1:
+        return Assemble({mov(0), {OpCode::Id::END}});
+    case 2:
+        return Assemble({mov(0), mov(1), {OpCode::Id::END}});
+    case 3:
+        return Assemble({mov(0), mov(1), mov(2), {OpCode::Id::END}});
+    default:
+        return Assemble({mov(0), mov(1), mov(2), mov(3), {OpCode::Id::END}});
+    }
+}
+
+VertexShaderBinary MatrixVertexShader() {
+    using nihstro::DestRegister;
+    using nihstro::OpCode;
+    using nihstro::SourceRegister;
+    // Float uniforms can only be addressed by src1 (src2 is a 5-bit input/temporary index).
+    return Assemble({
+        {OpCode::Id::DP4, DestRegister::MakeOutput(0), "x", SourceRegister::MakeFloat(0), "xyzw",
+         SourceRegister::MakeInput(0), "xyzw"},
+        {OpCode::Id::DP4, DestRegister::MakeOutput(0), "y", SourceRegister::MakeFloat(1), "xyzw",
+         SourceRegister::MakeInput(0), "xyzw"},
+        {OpCode::Id::DP4, DestRegister::MakeOutput(0), "z", SourceRegister::MakeFloat(2), "xyzw",
+         SourceRegister::MakeInput(0), "xyzw"},
+        {OpCode::Id::DP4, DestRegister::MakeOutput(0), "w", SourceRegister::MakeFloat(3), "xyzw",
+         SourceRegister::MakeInput(0), "xyzw"},
+        {OpCode::Id::MOV, DestRegister::MakeOutput(1), SourceRegister::MakeInput(1)},
+        {OpCode::Id::MOV, DestRegister::MakeOutput(2), SourceRegister::MakeInput(2)},
+        {OpCode::Id::END},
+    });
+}
+
+std::vector<OutputMap> DefaultOutputMaps(u32 num_outputs) {
+    using S = OutputSemantic;
+    const std::array<OutputMap, 4> all{{
+        {S::POSITION_X, S::POSITION_Y, S::POSITION_Z, S::POSITION_W},
+        {S::COLOR_R, S::COLOR_G, S::COLOR_B, S::COLOR_A},
+        {S::TEXCOORD0_U, S::TEXCOORD0_V, S::TEXCOORD0_W, S::INVALID},
+        {S::TEXCOORD1_U, S::TEXCOORD1_V, S::TEXCOORD2_U, S::TEXCOORD2_V},
+    }};
+    REQUIRE(num_outputs <= all.size());
+    return {all.begin(), all.begin() + num_outputs};
+}
+
+void PushVertex(VertexArrayDraw& draw, Common::Vec4f position, Common::Vec4f color,
+                Common::Vec4f texcoord) {
+    const std::array<Common::Vec4f, 3> attributes{position, color, texcoord};
+    for (u32 i = 0; i < draw.num_attributes; ++i) {
+        const auto& a = attributes[std::min<u32>(i, 2)];
+        draw.vertices.insert(draw.vertices.end(), {a.x, a.y, a.z, a.w});
+    }
+}
+
+void DrawVertexArrays(EmuEnv& env, RegWriter& writer, const VertexShaderBinary& shader,
+                      const VertexArrayDraw& draw, std::span<const OutputMap> outputs) {
+    using Pica::PipelineRegs;
+    const u32 num_attributes = draw.num_attributes;
+    const u32 stride = num_attributes * 4 * sizeof(float);
+    REQUIRE(draw.vertices.size() % (num_attributes * 4) == 0);
+
+    // Vertex data followed by the index buffer.
+    const u32 vertex_bytes = static_cast<u32>(draw.vertices.size() * sizeof(float));
+    const u32 index_offset = Common::AlignUp(vertex_bytes, 16);
+    auto memory = env.Phys(VERTEX_DATA_PADDR, index_offset + 0x10000);
+    std::memcpy(memory.data(), draw.vertices.data(), vertex_bytes);
+    if (draw.short_indices) {
+        std::memcpy(memory.data() + index_offset, draw.indices.data(),
+                    draw.indices.size() * sizeof(u16));
+    } else {
+        for (std::size_t i = 0; i < draw.indices.size(); ++i) {
+            memory[index_offset + i] = static_cast<u8>(draw.indices[i]);
+        }
+    }
+
+    writer.UploadVertexShader(shader.program, shader.swizzle);
+
+    auto& regs = writer.Regs();
+    auto& attribs = regs.pipeline.vertex_attributes;
+    attribs.base_address.Assign(VERTEX_DATA_PADDR / 16);
+    // All attributes are float4.
+    attribs.format0.Assign(PipelineRegs::VertexAttributeFormat::FLOAT);
+    attribs.size0.Assign(3);
+    attribs.format1.Assign(PipelineRegs::VertexAttributeFormat::FLOAT);
+    attribs.size1.Assign(3);
+    attribs.format2.Assign(PipelineRegs::VertexAttributeFormat::FLOAT);
+    attribs.size2.Assign(3);
+    attribs.format3.Assign(PipelineRegs::VertexAttributeFormat::FLOAT);
+    attribs.size3.Assign(3);
+    attribs.attribute_mask.Assign(0);
+    attribs.max_attribute_index.Assign(num_attributes - 1);
+    for (auto& loader : attribs.attribute_loaders) {
+        loader.data_offset.Assign(0);
+        loader.component_count.Assign(0);
+        loader.byte_count.Assign(0);
+    }
+    auto& loader = attribs.attribute_loaders[0];
+    loader.data_offset.Assign(0);
+    loader.comp0.Assign(0);
+    loader.comp1.Assign(1);
+    loader.comp2.Assign(2);
+    loader.comp3.Assign(3);
+    loader.component_count.Assign(num_attributes);
+    loader.byte_count.Assign(stride);
+
+    regs.pipeline.index_array.offset.Assign(index_offset);
+    using IndexArray = decltype(regs.pipeline.index_array);
+    regs.pipeline.index_array.format.Assign(draw.short_indices ? IndexArray::SHORT
+                                                               : IndexArray::BYTE);
+    const u32 num_vertices =
+        draw.num_vertices != 0
+            ? draw.num_vertices
+            : (draw.indices.empty()
+                   ? static_cast<u32>(draw.vertices.size() / (num_attributes * 4)) -
+                         draw.vertex_offset
+                   : static_cast<u32>(draw.indices.size()));
+    regs.pipeline.num_vertices = num_vertices;
+    regs.pipeline.vertex_offset = draw.vertex_offset;
+    regs.pipeline.use_gs.Assign(PipelineRegs::UseGS::No);
+    regs.pipeline.gpu_mode = PipelineRegs::GPUMode::Drawing;
+    regs.pipeline.max_input_attrib_index.Assign(num_attributes - 1);
+    regs.pipeline.vs_outmap_total_minus_1_a.Assign(static_cast<u32>(outputs.size()) - 1);
+    regs.pipeline.vs_outmap_total_minus_1_b.Assign(static_cast<u32>(outputs.size()) - 1);
+    regs.pipeline.triangle_topology.Assign(draw.topology);
+
+    regs.vs.max_input_attribute_index.Assign(num_attributes - 1);
+    regs.vs.shader_mode.Assign(Pica::ShaderRegs::VS);
+    regs.vs.main_offset.Assign(0);
+    regs.vs.input_attribute_to_register_map_low = 0x76543210;
+    regs.vs.input_attribute_to_register_map_high = 0xFEDCBA98;
+    regs.vs.output_mask.Assign((1u << outputs.size()) - 1);
+
+    regs.rasterizer.vs_output_total.Assign(static_cast<u32>(outputs.size()));
+    for (std::size_t i = 0; i < 7; ++i) {
+        auto& out = regs.rasterizer.vs_output_attributes[i];
+        if (i < outputs.size()) {
+            out.map_x.Assign(outputs[i].x);
+            out.map_y.Assign(outputs[i].y);
+            out.map_z.Assign(outputs[i].z);
+            out.map_w.Assign(outputs[i].w);
+        } else {
+            out.raw = 0x1F1F1F1F;
+        }
+    }
+    writer.Commit();
+
+    const bool indexed = !draw.indices.empty();
+    writer.Raw(indexed ? PICA_REG_INDEX(pipeline.trigger_draw_indexed)
+                       : PICA_REG_INDEX(pipeline.trigger_draw),
+               1);
+    // Restart the primitive assembler so strips/fans do not leak into the next draw.
+    writer.Raw(PICA_REG_INDEX(pipeline.restart_primitive), 1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -753,8 +1012,16 @@ std::vector<std::vector<u8>> RunOnce(const Scenario& scenario, std::span<const R
 
 } // Anonymous namespace
 
+bool OracleOnly() {
+    const char* value = std::getenv("METAL_TEST_ORACLE_ONLY");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
 DualResult RunBoth(const Scenario& scenario, std::span<const Region> regions, u64 vram_seed,
                    u32 metal_resolution_factor) {
+    if (OracleOnly()) {
+        return RunSoftwareTwice(scenario, regions, vram_seed);
+    }
     DualResult result;
     {
         ScopedSettings settings{Settings::GraphicsAPI::Software};
@@ -797,6 +1064,15 @@ void CheckFramebufferScenario(std::string_view name, const FramebufferSetup& fb,
     const Image actual = DecodeColorBuffer(result.metal[0], fb.width, fb.height, color_format);
     const auto color = CompareImages(expected, actual, color_tolerance.max_channel_delta);
     const bool color_ok = color.Passed(color_tolerance);
+    if (OracleOnly()) {
+        DumpImages(fmt::format("{}/oracle_color", name), expected, actual);
+        if (depth_tolerance) {
+            const auto depth_format = ToPixelFormat(fb.depth_format);
+            const Image depth =
+                DecodeDepthBuffer(result.software[1], fb.width, fb.height, depth_format);
+            DumpImages(fmt::format("{}/oracle_depth", name), depth, depth);
+        }
+    }
     if (!color_ok) {
         DumpImages(fmt::format("{}/color", name), expected, actual);
     }

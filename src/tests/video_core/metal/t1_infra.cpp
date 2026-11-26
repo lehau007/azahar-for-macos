@@ -203,6 +203,9 @@ TEST_CASE("Scheduler reuses render encoders for identical load passes", "[metal]
     MTL::RenderCommandEncoder* first =
         scheduler.GetRenderEncoder(MakePass(target.get(), MTL::LoadActionLoad));
     REQUIRE(first != nullptr);
+    // Keep our own reference: once the scheduler ends `first`, Metal could otherwise hand its
+    // address to the next encoder and the identity comparison below would be meaningless.
+    const auto keep_first = Metal::Retain(first);
     MTL::RenderCommandEncoder* again =
         scheduler.GetRenderEncoder(MakePass(target.get(), MTL::LoadActionLoad));
     CHECK(again == first);

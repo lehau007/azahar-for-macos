@@ -227,6 +227,13 @@ public:
     /// Writes one register unconditionally (including triggers) and submits immediately.
     void Raw(u32 id, u32 value);
 
+    /// Uploads a vertex shader program and its operand descriptors (swizzle patterns) through
+    /// the vs.program / vs.swizzle_patterns ports.
+    void UploadVertexShader(std::span<const u32> program, std::span<const u32> swizzle);
+
+    /// Uploads float32 vertex shader uniforms c[first_index]... through vs.uniform_setup.
+    void UploadVertexUniforms(u32 first_index, std::span<const Common::Vec4f> values);
+
 private:
     void Write(u32 id, u32 value);
     void WriteRepeated(u32 id, std::span<const u32> values);
@@ -261,6 +268,70 @@ Pica::OutputVertex MakeVertex(float x, float y, float z, Common::Vec4f color,
 
 /// Two triangles covering the whole viewport with a single color.
 std::vector<Pica::OutputVertex> FullScreenQuad(Common::Vec4f color, float z = -0.5f);
+
+using StateTweak = std::function<void(Pica::RegsInternal&)>;
+
+/// Enables texture unit 0 as a 2D texture (nearest filtering, clamp to edge) and makes TEV
+/// stage 0 output it unmodified (color and alpha).
+void SetupTexture0(Pica::RegsInternal& regs, PAddr addr, u32 width, u32 height,
+                   Pica::TexturingRegs::TextureFormat format);
+
+/// SetupDefaultState + tweak, commit, then draws `vertices` through the backend's
+/// AddTriangle/DrawTriangles path (software vertex processing).
+void DrawWithDefaultState(EmuEnv& env, Backend& backend, const FramebufferSetup& fb,
+                          std::span<const Pica::OutputVertex> vertices,
+                          const StateTweak& tweak = {});
+
+/// Two triangles covering the pixel rectangle [x0, x1) x [y0, y1) of a full-framebuffer
+/// viewport. Edges lie exactly on pixel boundaries, so coverage is unambiguous. Texture
+/// coordinate 0 spans (0, 0) -> (1, 1) across the rectangle.
+std::vector<Pica::OutputVertex> PixelRect(const FramebufferSetup& fb, u32 x0, u32 y0, u32 x1,
+                                          u32 y1, Common::Vec4f color, float z = -0.5f);
+
+// ---------------------------------------------------------------------------------------------
+// Full PICA pipeline draws (vertex arrays + vertex shader + trigger_draw)
+// ---------------------------------------------------------------------------------------------
+
+struct VertexShaderBinary {
+    std::vector<u32> program;
+    std::vector<u32> swizzle;
+};
+
+/// Vertex shader that copies input v[i] to output o[i] for i < num_attributes.
+VertexShaderBinary PassthroughVertexShader(u32 num_attributes);
+
+/// Vertex shader: o0 = (dp4(v0, c0), dp4(v0, c1), dp4(v0, c2), dp4(v0, c3)), o1 = v1, o2 = v2.
+VertexShaderBinary MatrixVertexShader();
+
+using OutputSemantic = Pica::RasterizerRegs::VSOutputAttributes::Semantic;
+
+struct OutputMap {
+    OutputSemantic x, y, z, w;
+};
+
+/// o0 = position, o1 = color, o2 = texcoord0 (+ texcoord0_w), o3 = texcoord1/texcoord2.
+std::vector<OutputMap> DefaultOutputMaps(u32 num_outputs);
+
+struct VertexArrayDraw {
+    /// Interleaved float attributes, 4 floats per attribute, num_attributes per vertex.
+    std::vector<float> vertices;
+    u32 num_attributes = 2;
+    /// Empty for non-indexed draws.
+    std::vector<u16> indices;
+    bool short_indices = true;
+    Pica::PipelineRegs::TriangleTopology topology = Pica::PipelineRegs::TriangleTopology::List;
+    u32 vertex_offset = 0; ///< first vertex for non-indexed draws
+    u32 num_vertices = 0;  ///< 0 = derived from indices or vertices
+};
+
+/// Programs vertex input/output state for `shader` and draws `draw` through PicaCore
+/// (trigger_draw / trigger_draw_indexed). Fragment state must already be committed.
+void DrawVertexArrays(EmuEnv& env, RegWriter& writer, const VertexShaderBinary& shader,
+                      const VertexArrayDraw& draw, std::span<const OutputMap> outputs);
+
+/// Appends one vertex (position + color [+ texcoord]) in the VertexArrayDraw float layout.
+void PushVertex(VertexArrayDraw& draw, Common::Vec4f position, Common::Vec4f color,
+                Common::Vec4f texcoord = {0.f, 0.f, 0.f, 0.f});
 
 // ---------------------------------------------------------------------------------------------
 // Images and comparison
@@ -332,6 +403,11 @@ struct DualResult {
     std::vector<std::vector<u8>> software; ///< one entry per requested region
     std::vector<std::vector<u8>> metal;
 };
+
+/// True when METAL_TEST_ORACLE_ONLY is set: RunBoth then runs the software backend twice
+/// instead of software + Metal, and CheckFramebufferScenario always dumps the oracle images.
+/// Used to review test scenarios themselves (determinism, sensible reference output).
+bool OracleOnly();
 
 /// Runs `scenario` on the software and the Metal backend from identical initial state and
 /// returns the requested memory regions after Finish().

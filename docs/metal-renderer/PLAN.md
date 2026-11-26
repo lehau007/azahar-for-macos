@@ -117,8 +117,25 @@ Phase 0 deliverables (done):
   `condition_variable_any` stop callback notifies without the queue mutex). It made destroying
   a `RasterizerSoftware` hang intermittently.
 
+Phase 0, second batch (done):
+- T5 core (`t5_raster_core.cpp`, tag `[t5core]`): formats, viewport, scissor, culling, clip
+  plane, depth funcs x formats, W-buffer, depth range, stencil actions/funcs/masks, alpha test,
+  blending, 16 logic ops, write masks, write-permission registers, many draws, render target
+  switches, upscaled rendering, CPU writes between draws.
+- T5 pipeline (`t5_pipeline.cpp`, tag `[t5pipe]`): full PICA draws through
+  `PicaCore::DrawArrays` (list/strip/fan, u8/u16 indices, vertex offset, matrix VS + uniforms,
+  program changes, ~4 MB of vertex data). On Metal every draw must go through
+  `AccelerateDrawBatch` (`RasterizerMetal::GetAcceleratedDrawCount()`).
+- T6 (`t6_cache_coherence.cpp`): fill-then-draw, render -> display transfer, partial flush,
+  CPU writes, format aliasing; `[tex]` cases need texture unit 0 sampling.
+- T7 (`t7_present.cpp`): screenshots through `RendererMetal::PresentFrame()` (contract in
+  `renderer_metal.h`): both screens, formats, upscaled layouts, swapped screens, double
+  buffering, LCD color fill, GPU-resident frame via AccelerateDisplay, 300 frames.
+- `METAL_TEST_ORACLE_ONLY=1` runs the software backend twice instead of software + Metal and
+  dumps the oracle images: use it to review new scenarios (all T5/T6 scenarios were reviewed
+  this way).
+
 Still to be written by the main session before the corresponding phase starts:
-- T5 core (draw path, depth/stencil/blend/logic op), T6, T7: before phase 3 / agent G.
 - T5 texturing/TEV (agent E) and lighting/fog/proctex/shadow (agent F): before those agents.
 - T8 (CiTrace extension + replay): phase 4.
 

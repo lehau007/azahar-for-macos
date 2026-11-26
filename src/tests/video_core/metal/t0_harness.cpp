@@ -13,22 +13,6 @@
 using namespace MetalTest;
 using Pica::FramebufferRegs;
 
-namespace {
-
-void DrawWithDefaultState(EmuEnv& env, Backend& backend, const FramebufferSetup& fb,
-                          std::span<const Pica::OutputVertex> vertices,
-                          const std::function<void(Pica::RegsInternal&)>& tweak = {}) {
-    RegWriter writer{env};
-    SetupDefaultState(writer.Regs(), fb);
-    if (tweak) {
-        tweak(writer.Regs());
-    }
-    writer.Commit();
-    backend.DrawTriangles(vertices);
-}
-
-} // Anonymous namespace
-
 TEST_CASE("ToF24 round trips representable values", "[metal][t0]") {
     for (const float value : {0.f, 1.f, -1.f, 0.5f, -0.25f, 2.f, 32.f, 200.f, 400.f}) {
         CHECK(Pica::f24::FromRaw(ToF24(value)).ToFloat32() == value);
@@ -171,4 +155,91 @@ TEST_CASE("Software memory fill writes the fill value", "[metal][t0]") {
         wrong += word != 0xDEADBEEF;
     }
     CHECK(wrong == 0);
+}
+
+namespace {
+
+/// Runs one PICA pipeline draw on the software backend and returns the decoded color buffer.
+Image SoftwarePipelineDraw(const FramebufferSetup& fb, const VertexShaderBinary& shader,
+                           const VertexArrayDraw& draw, std::span<const Common::Vec4f> uniforms) {
+    const std::array<Region, 1> regions{{{fb.color_addr, fb.ColorSize()}}};
+    const auto scenario = [&](EmuEnv& env, Backend& backend) {
+        RegWriter writer{env};
+        SetupDefaultState(writer.Regs(), fb);
+        writer.Commit();
+        if (!uniforms.empty()) {
+            writer.UploadVertexUniforms(0, uniforms);
+        }
+        DrawVertexArrays(env, writer, shader, draw, DefaultOutputMaps(draw.num_attributes));
+    };
+    const auto result = RunSoftwareTwice(scenario, regions);
+    CHECK(result.software == result.metal);
+    return DecodeColorBuffer(result.software[0], fb.width, fb.height,
+                             VideoCore::PixelFormat::RGBA8);
+}
+
+u32 CountColor(const Image& image, Common::Vec4<u8> color) {
+    u32 count = 0;
+    for (u32 y = 0; y < image.height; ++y) {
+        for (u32 x = 0; x < image.width; ++x) {
+            count += image.At(x, y) == color;
+        }
+    }
+    return count;
+}
+
+} // Anonymous namespace
+
+TEST_CASE("Software pipeline draw: passthrough shader, list and indexed", "[metal][t0]") {
+    const FramebufferSetup fb{};
+    VertexArrayDraw draw;
+    for (const auto [x, y] : {std::pair{-1.f, -1.f}, {1.f, -1.f}, {1.f, 1.f}, {-1.f, -1.f},
+                              {1.f, 1.f}, {-1.f, 1.f}}) {
+        PushVertex(draw, {x, y, -0.5f, 1.f}, {0.f, 1.f, 0.f, 1.f});
+    }
+    const auto full = SoftwarePipelineDraw(fb, PassthroughVertexShader(2), draw, {});
+    CHECK(CountColor(full, {0, 255, 0, 255}) == fb.width * fb.height);
+
+    // Same quad through 4 vertices + u8 indices.
+    VertexArrayDraw indexed;
+    for (const auto [x, y] : {std::pair{-1.f, -1.f}, {1.f, -1.f}, {1.f, 1.f}, {-1.f, 1.f}}) {
+        PushVertex(indexed, {x, y, -0.5f, 1.f}, {1.f, 0.f, 1.f, 1.f});
+    }
+    indexed.indices = {0, 1, 2, 0, 2, 3};
+    indexed.short_indices = false;
+    const auto by_index = SoftwarePipelineDraw(fb, PassthroughVertexShader(2), indexed, {});
+    CHECK(CountColor(by_index, {255, 0, 255, 255}) == fb.width * fb.height);
+}
+
+TEST_CASE("Software pipeline draw: fan and vertex offset", "[metal][t0]") {
+    const FramebufferSetup fb{};
+    VertexArrayDraw fan;
+    fan.topology = Pica::PipelineRegs::TriangleTopology::Fan;
+    // Two junk vertices skipped by vertex_offset, then a full-screen fan.
+    for (const auto [x, y] : {std::pair{0.f, 0.f}, {0.f, 0.f}, {-1.f, -1.f}, {1.f, -1.f},
+                              {1.f, 1.f}, {-1.f, 1.f}}) {
+        PushVertex(fan, {x, y, -0.5f, 1.f}, {0.f, 0.f, 1.f, 1.f});
+    }
+    fan.vertex_offset = 2;
+    const auto image = SoftwarePipelineDraw(fb, PassthroughVertexShader(2), fan, {});
+    CHECK(CountColor(image, {0, 0, 255, 255}) == fb.width * fb.height);
+}
+
+TEST_CASE("Software pipeline draw: matrix shader reads uniforms", "[metal][t0]") {
+    const FramebufferSetup fb{};
+    VertexArrayDraw draw;
+    // A full-screen quad scaled by 0.5 in x and shifted right by 0.5 covers the right half.
+    for (const auto [x, y] : {std::pair{-1.f, -1.f}, {1.f, -1.f}, {1.f, 1.f}, {-1.f, -1.f},
+                              {1.f, 1.f}, {-1.f, 1.f}}) {
+        PushVertex(draw, {x, y, -0.5f, 1.f}, {1.f, 1.f, 0.f, 1.f});
+    }
+    const std::array<Common::Vec4f, 4> m{{
+        {0.5f, 0.f, 0.f, 0.5f},
+        {0.f, 1.f, 0.f, 0.f},
+        {0.f, 0.f, 1.f, 0.f},
+        {0.f, 0.f, 0.f, 1.f},
+    }};
+    const auto image = SoftwarePipelineDraw(fb, MatrixVertexShader(), draw, m);
+    CHECK(CountColor(image, {255, 255, 0, 255}) == fb.width * fb.height / 2);
+    CHECK(image.At(fb.width - 1, 0) == Common::Vec4<u8>{255, 255, 0, 255});
 }

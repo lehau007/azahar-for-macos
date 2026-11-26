@@ -64,12 +64,19 @@ public:
         return res_cache;
     }
 
+    /// Test hook: number of AccelerateDrawBatch calls that returned true (hardware vertex
+    /// shader path). Must be maintained by the implementation.
+    [[nodiscard]] u64 GetAcceleratedDrawCount() const noexcept {
+        return accelerated_draw_count;
+    }
+
 private:
     const Instance& instance;
     Scheduler& scheduler;
     PipelineCache pipeline_cache;
     TextureRuntime runtime;
     RasterizerCache res_cache;
+    u64 accelerated_draw_count{};
 };
 
 } // namespace Metal
