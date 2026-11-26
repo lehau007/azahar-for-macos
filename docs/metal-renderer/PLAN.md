@@ -1,0 +1,127 @@
+# Metal renderer: plan and rules
+
+Branch: `metal-renderer`. Private fork, not intended for upstream.
+
+Goal: a native Metal backend (`src/video_core/renderer_metal/`) for Apple Silicon, written in
+C++20 + metal-cpp, built test-first. The Software renderer is the reference oracle.
+
+## 1. Oracle
+
+- `SwRenderer::RasterizerSoftware` (CPU, deterministic) is the reference for everything that
+  rasterizes. `SwRenderer::SwBlitter` is the reference for Fill / DisplayTransfer / TextureCopy.
+- Both the oracle and Metal must leave their result in emulated VRAM in PICA pixel format
+  (Metal: after `FlushAll()`). Tests compare VRAM bytes of the color and depth buffers.
+- On failure the harness writes `expected.png`, `actual.png` and `diff.png` (lodepng) to
+  `build/test-artifacts/<test-name>/`.
+- Vulkan/MoltenVK is not used as an oracle.
+
+## 2. Test groups
+
+All tests live in `src/tests/video_core/metal/`, use Catch2, carry the tags `[metal][tN]`, and
+SKIP (not fail) when `MTL::CreateSystemDefaultDevice()` returns null.
+
+| Group | Covers | Pass criterion |
+|---|---|---|
+| T0 harness | SW-vs-SW determinism, VRAM snapshot, image diff, PNG dump | exact |
+| T1 infra | device, stream buffer write/readback, scheduler submit + fence wait, 1000 frames without leaks | exact |
+| T2 texture formats | 14 PICA texture formats + D16/D24/D24S8 upload/download round trip, res scale 1x/2x/4x | exact vs CPU codec |
+| T3 transfer | Fill 16/24/32, DisplayTransfer (format convert, flip, scaling, tiled/linear), TextureCopy with gaps | exact vs SwBlitter |
+| T4 shader compile | ~500 seeded random FS configs + sample VS programs: SPIR-V -> MSL -> MTLLibrary | 100% compile |
+| T5 rasterization | viewport/scissor/clip/cull, depth funcs, stencil, alpha test, blending, 16 logic ops, write masks, texture sampling, TEV 6 stages, fog, lighting + LUTs, proctex, shadow, strip/fan, indexed/non-indexed | per-case tolerance vs SW |
+| T6 cache coherence | CPU overwrite after GPU draw, render-to-texture then sample, partial flush | per-case tolerance vs SW |
+| T7 present | offscreen present, dual-screen layouts, `RequestScreenshot` matches framebuffer | per-case tolerance vs SW |
+| T8 E2E | CiTrace (extended with LUT state) captured from real games, replayed on SW and Metal | SSIM >= 0.98 |
+
+### Tolerance policy
+
+- Tolerances are declared per test case in the test source (max per-channel delta, max % of
+  mismatching pixels). They start strict.
+- Only the reviewer (main session) may loosen a tolerance, and only with a comment in the test
+  explaining the measured hardware-vs-software difference.
+
+## 3. Phases
+
+```
+Phase 0  main session  skeleton + harness + tests T0-T7 + Metal class headers (stubs)
+Phase 1  Agent A       infra: instance, scheduler, stream buffer, RAII helpers      -> T1
+Phase 2  Agent B || C  B: texture runtime + blit helper (T2, T3) | C: pipeline cache + MSL (T4)
+Phase 3  Agent D       core draw path, depth/stencil/blend, cache coherence (T5 core, T6)
+         Agent E || F  E: texturing + TEV | F: lighting/fog/proctex/shadow (rest of T5)
+         Agent G       renderer + present to CAMetalLayer (T7), parallel with phase 3
+Phase 4                CiTrace extension + replay (T8), performance, real games
+```
+
+If E and F conflict heavily on shader/uniform code they run sequentially instead.
+
+## 4. File ownership
+
+| Owner | Files under `src/video_core/renderer_metal/` |
+|---|---|
+| Phase 0 | `mtl_common.h`, all headers (initial declarations), CMake, `video_core.cpp` factory |
+| A | `mtl_instance.*`, `mtl_scheduler.*`, `mtl_stream_buffer.*`, `mtl_resource.*` |
+| B | `mtl_texture_runtime.*`, `mtl_blit_helper.*`, `pica_to_mtl.h` (formats) |
+| C | `mtl_pipeline_cache.*`, `mtl_shader_util.*` |
+| D | `mtl_rasterizer.*`, `mtl_rasterizer_cache.cpp` |
+| E / F | `mtl_rasterizer.*` (their feature sections), shader generator adjustments |
+| G | `renderer_metal.*`, `mtl_present.*`, Metal host shaders |
+
+An agent may change a header owned by someone else only when unavoidable, and must say so in
+its report.
+
+## 5. Rules for agents
+
+1. Work in your own git worktree. Touch only files you own (section 4).
+2. **Never modify anything under `src/tests/`, tolerances, or reference images.** If you
+   believe a test is wrong, stop and report why. Do not work around it.
+3. Done means: your group's tests pass, and the full existing suite still passes. Paste the
+   test output in your report.
+4. No new third-party dependencies without asking.
+5. Follow the code style of the surrounding Vulkan backend (naming, namespaces, clang-format).
+
+## 6. Review gate (main session, per agent)
+
+1. Re-run the tests independently; do not trust the report alone.
+2. Review the diff: correctness, resource lifetime (retain/release, autorelease pools),
+   synchronization, cases the tests do not cover.
+3. Merge into `metal-renderer`, run the full suite again.
+
+## 7. Build and run
+
+```sh
+# fresh worktree only:
+git submodule update --init --recursive --jobs 8
+
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DENABLE_QT=OFF -DENABLE_METAL=ON -DENABLE_TESTS=ON -DENABLE_ROOM=OFF
+ninja -C build tests
+
+# Always run tests from the build directory, with a timeout (a hang must not block you):
+cd build
+perl -e 'alarm 600; exec @ARGV' ./bin/Release/tests "[t1]"      # your group
+perl -e 'alarm 900; exec @ARGV' ./bin/Release/tests "~[metal]"  # existing suite
+```
+
+Failure images land in `build/test-artifacts/<test>/`.
+
+## 8. Status and notes
+
+Phase 0 deliverables (done):
+- `GraphicsAPI::Metal`, `ENABLE_METAL` (requires `ENABLE_VULKAN`, reuses its SPIR-V generators),
+  metal-cpp (downloaded at configure time, SHA-256 pinned), SPIRV-Cross submodule.
+- `src/video_core/renderer_metal/`: headers for every component and stub implementations.
+  `RasterizerMetal` already forwards Flush/Invalidate/Accelerate{Fill,DisplayTransfer,TextureCopy}
+  to the `RasterizerCache`, exactly like the Vulkan backend. Drawing is a stub.
+- Test hooks: `RasterizerMetal::GetResCache()`, `MetalTest::Backend::CacheSurface()`.
+- Harness + T0 (passing), T1, T2, T3, T4 (failing against stubs, as intended).
+- Fixed a pre-existing lost-wakeup hang in `Common::StatefulThreadWorker` destruction (libc++
+  `condition_variable_any` stop callback notifies without the queue mutex). It made destroying
+  a `RasterizerSoftware` hang intermittently.
+
+Still to be written by the main session before the corresponding phase starts:
+- T5 core (draw path, depth/stencil/blend/logic op), T6, T7: before phase 3 / agent G.
+- T5 texturing/TEV (agent E) and lighting/fog/proctex/shadow (agent F): before those agents.
+- T8 (CiTrace extension + replay): phase 4.
+
+Transfer acceleration expectations in T3 follow the Vulkan backend's behaviour as read from
+`rasterizer_cache.h`. If an agent finds a case where acceleration is impossible by design, it
+reports it instead of working around the assertion.

@@ -205,6 +205,39 @@ if (ENABLE_VULKAN)
     target_link_libraries(video_core PRIVATE vulkan-headers vma sirit SPIRV glslang)
 endif()
 
+if (ENABLE_METAL)
+    target_sources(video_core PRIVATE
+        renderer_metal/mtl_blit_helper.cpp
+        renderer_metal/mtl_blit_helper.h
+        renderer_metal/mtl_common.cpp
+        renderer_metal/mtl_common.h
+        renderer_metal/mtl_instance.cpp
+        renderer_metal/mtl_instance.h
+        renderer_metal/mtl_pipeline_cache.cpp
+        renderer_metal/mtl_pipeline_cache.h
+        renderer_metal/mtl_rasterizer.cpp
+        renderer_metal/mtl_rasterizer.h
+        renderer_metal/mtl_rasterizer_cache.cpp
+        renderer_metal/mtl_scheduler.cpp
+        renderer_metal/mtl_scheduler.h
+        renderer_metal/mtl_shader_util.cpp
+        renderer_metal/mtl_shader_util.h
+        renderer_metal/mtl_stream_buffer.cpp
+        renderer_metal/mtl_stream_buffer.h
+        renderer_metal/mtl_texture_runtime.cpp
+        renderer_metal/mtl_texture_runtime.h
+        renderer_metal/renderer_metal.cpp
+        renderer_metal/renderer_metal.h
+    )
+    find_library(METAL_FRAMEWORK Metal REQUIRED)
+    find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
+    find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
+    # metal-cpp headers appear in renderer_metal public headers, so consumers (tests) need them.
+    target_link_libraries(video_core PUBLIC metal-cpp ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK}
+                          ${FOUNDATION_FRAMEWORK})
+    target_link_libraries(video_core PRIVATE spirv-cross-msl spirv-cross-glsl spirv-cross-core)
+endif()
+
 if(ENABLE_SDL2)
     target_link_libraries(video_core PRIVATE SDL2::SDL2)
 endif()

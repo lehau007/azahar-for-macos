@@ -33,6 +33,21 @@ endif()
 target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_core)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} catch2 nihstro-headers Threads::Threads)
 
+if (ENABLE_METAL)
+    # Metal renderer differential tests (see docs/metal-renderer/PLAN.md)
+    target_sources(tests PRIVATE
+        video_core/metal/harness.cpp
+        video_core/metal/harness.h
+        video_core/metal/t0_harness.cpp
+        video_core/metal/t1_infra.cpp
+        video_core/metal/t2_texture_formats.cpp
+        video_core/metal/t3_transfer.cpp
+        video_core/metal/t4_shader_compile.cpp
+    )
+    target_link_libraries(tests PRIVATE lodepng tsl::robin_map)
+    target_include_directories(tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+endif()
+
 if (ENABLE_LIBRETRO)
     target_link_libraries(tests PRIVATE $<TARGET_OBJECTS:citra_libretro_common>)
 endif()

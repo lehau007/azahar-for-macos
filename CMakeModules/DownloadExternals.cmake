@@ -183,6 +183,20 @@ function(download_moltenvk)
     endif()
 endfunction()
 
+function(download_metal_cpp)
+    set(METAL_CPP_ZIP "${CMAKE_BINARY_DIR}/externals/metal-cpp.zip")
+    if (NOT EXISTS "${CMAKE_BINARY_DIR}/externals/metal-cpp")
+        if (NOT EXISTS ${METAL_CPP_ZIP})
+            file(DOWNLOAD https://developer.apple.com/metal/cpp/files/metal-cpp_macOS15.2_iOS18.2.zip
+                ${METAL_CPP_ZIP} SHOW_PROGRESS
+                EXPECTED_HASH SHA256=3437e4abfbd3d45217f34772ef3502f31ba3358e5fb6ac9d0ca952a047bcfe25)
+        endif()
+
+        execute_process(COMMAND ${CMAKE_COMMAND} -E tar xf "${METAL_CPP_ZIP}"
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/externals")
+    endif()
+endfunction()
+
 function(get_external_prefix lib_name prefix_var)
     set(${prefix_var} "${CMAKE_BINARY_DIR}/externals/${lib_name}" PARENT_SCOPE)
 endfunction()

@@ -432,6 +432,32 @@ if (ENABLE_OPENGL)
     add_subdirectory(glad EXCLUDE_FROM_ALL)
 endif()
 
+# Metal dependencies
+if (ENABLE_METAL)
+    # metal-cpp (header-only C++ bindings for Metal, downloaded at configure time)
+    download_metal_cpp()
+    add_library(metal-cpp INTERFACE)
+    target_include_directories(metal-cpp SYSTEM INTERFACE "${CMAKE_BINARY_DIR}/externals/metal-cpp")
+
+    # SPIRV-Cross (SPIR-V -> MSL)
+    set(SPIRV_CROSS_CLI OFF CACHE BOOL "")
+    set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "")
+    set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "")
+    set(SPIRV_CROSS_ENABLE_MSL ON CACHE BOOL "")
+    set(SPIRV_CROSS_ENABLE_HLSL OFF CACHE BOOL "")
+    set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "")
+    set(SPIRV_CROSS_ENABLE_REFLECT OFF CACHE BOOL "")
+    set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "")
+    set(SPIRV_CROSS_ENABLE_UTIL OFF CACHE BOOL "")
+    set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "")
+    set(SPIRV_CROSS_STATIC ON CACHE BOOL "")
+    set(SPIRV_CROSS_SHARED OFF CACHE BOOL "")
+    add_subdirectory(spirv-cross EXCLUDE_FROM_ALL)
+    target_disable_warnings(spirv-cross-core)
+    target_disable_warnings(spirv-cross-glsl)
+    target_disable_warnings(spirv-cross-msl)
+endif()
+
 # Vulkan dependencies
 if (ENABLE_VULKAN)
     # spirv-headers
