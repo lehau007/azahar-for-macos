@@ -91,6 +91,10 @@ void FragmentModule::Generate() {
         break;
     case FramebufferRegs::LogicOp::CopyInverted:
         // out += "color = ~color;\n";
+        if (profile.is_metal) {
+            // For UNORM targets ~c == 1.0 - c (same as the Metal GLSL path).
+            color = OpFSub(vec_ids.Get(4), ConstF32(1.f, 1.f, 1.f, 1.f), color);
+        }
         break;
     case FramebufferRegs::LogicOp::NoOp:
         // We need to discard the color, but not necessarily the depth. This is not possible

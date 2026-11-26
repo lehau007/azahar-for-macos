@@ -882,7 +882,12 @@ void FragmentModule::WriteLogicOp() {
         // Take the color output as-is
         break;
     case FramebufferRegs::LogicOp::CopyInverted:
-        out += "color = ~color;\n";
+        if (profile.is_metal) {
+            // '~' is not defined for vec4. For UNORM targets ~c == 1.0 - c.
+            out += "color = vec4(1.0) - color;\n";
+        } else {
+            out += "color = ~color;\n";
+        }
         break;
     case FramebufferRegs::LogicOp::NoOp:
         // We need to discard the color, but not necessarily the depth. This is not possible
