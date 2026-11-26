@@ -130,6 +130,9 @@ static_assert(sizeof(ScreenRectVertex) == 16);
 /// Room for the CPU-decoded LCD framebuffers of a few frames (3 screens x 400x240 RGBA8 each).
 constexpr u64 UPLOAD_BUFFER_SIZE = 8 * 1024 * 1024;
 
+/// Real LCD framebuffers are 240 x 400 at most.
+constexpr u32 MAX_LCD_DIMENSION = 1024;
+
 const char* ErrorString(const NS::Error* error) {
     return error ? error->localizedDescription()->utf8String() : "unknown error";
 }
@@ -381,7 +384,10 @@ void RendererMetal::LoadFBFromMemory(const Pica::FramebufferConfig& framebuffer,
     const u32 height = framebuffer.height;
     const u32 stride = std::max<u32>(framebuffer.stride, width * bpp);
     const u32 size = stride * height;
-    if (width == 0 || height == 0 || framebuffer_addr == 0) {
+    // The dimensions are 16-bit guest register values: bound them before computing byte sizes,
+    // which would otherwise overflow or exceed the upload buffer.
+    if (width == 0 || height == 0 || width > MAX_LCD_DIMENSION || height > MAX_LCD_DIMENSION ||
+        framebuffer.stride > MAX_LCD_DIMENSION * 4 || framebuffer_addr == 0) {
         FillScreen({0, 0, 0}, screen);
         return;
     }
