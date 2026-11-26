@@ -46,6 +46,9 @@ struct Profile {
     std::array<VKFormatTraits, 16> vk_format_traits{};
 
     u8 is_vulkan{};
+    // Metal backend (uses the Vulkan dialect, is_vulkan = 1). Only changes code paths whose
+    // Vulkan output is invalid or missing; GL/Vulkan never set it.
+    u8 is_metal{};
 
     auto operator<=>(const Profile&) const = default;
 };

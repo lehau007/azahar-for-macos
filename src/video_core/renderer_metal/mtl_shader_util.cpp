@@ -2,40 +2,419 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
-// STUB (Phase 0). Owner: Agent C.
+#include <array>
+#include <cstdlib>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <SPIRV/GlslangToSpv.h>
+#include <fmt/format.h>
+#include <glslang/Include/ResourceLimits.h>
+#include <glslang/Public/ShaderLang.h>
+#include <spirv_msl.hpp>
 
+#include "common/logging/log.h"
+#include "common/settings.h"
+#include "video_core/pica/shader_setup.h"
+#include "video_core/renderer_metal/mtl_instance.h"
 #include "video_core/renderer_metal/mtl_shader_util.h"
+#include "video_core/shader/generator/glsl_shader_gen.h"
+#include "video_core/shader/generator/shader_gen.h"
 
 namespace Metal {
 
-Pica::Shader::Profile MakeShaderProfile(const Instance&) {
-    return {};
+namespace {
+
+/// MSL version targeted by SPIRV-Cross and the runtime compiler (macOS 13 supports MSL 3.0).
+constexpr u32 MslMajor = 3;
+constexpr u32 MslMinor = 0;
+
+// Same limits as the Vulkan backend (vk_shader_util.cpp).
+constexpr TBuiltInResource DefaultTBuiltInResource = {
+    .maxLights = 32,
+    .maxClipPlanes = 6,
+    .maxTextureUnits = 32,
+    .maxTextureCoords = 32,
+    .maxVertexAttribs = 64,
+    .maxVertexUniformComponents = 4096,
+    .maxVaryingFloats = 64,
+    .maxVertexTextureImageUnits = 32,
+    .maxCombinedTextureImageUnits = 80,
+    .maxTextureImageUnits = 32,
+    .maxFragmentUniformComponents = 4096,
+    .maxDrawBuffers = 32,
+    .maxVertexUniformVectors = 128,
+    .maxVaryingVectors = 8,
+    .maxFragmentUniformVectors = 16,
+    .maxVertexOutputVectors = 16,
+    .maxFragmentInputVectors = 15,
+    .minProgramTexelOffset = -8,
+    .maxProgramTexelOffset = 7,
+    .maxClipDistances = 8,
+    .maxComputeWorkGroupCountX = 65535,
+    .maxComputeWorkGroupCountY = 65535,
+    .maxComputeWorkGroupCountZ = 65535,
+    .maxComputeWorkGroupSizeX = 1024,
+    .maxComputeWorkGroupSizeY = 1024,
+    .maxComputeWorkGroupSizeZ = 64,
+    .maxComputeUniformComponents = 1024,
+    .maxComputeTextureImageUnits = 16,
+    .maxComputeImageUniforms = 8,
+    .maxComputeAtomicCounters = 8,
+    .maxComputeAtomicCounterBuffers = 1,
+    .maxVaryingComponents = 60,
+    .maxVertexOutputComponents = 64,
+    .maxGeometryInputComponents = 64,
+    .maxGeometryOutputComponents = 128,
+    .maxFragmentInputComponents = 128,
+    .maxImageUnits = 8,
+    .maxCombinedImageUnitsAndFragmentOutputs = 8,
+    .maxCombinedShaderOutputResources = 8,
+    .maxImageSamples = 0,
+    .maxVertexImageUniforms = 0,
+    .maxTessControlImageUniforms = 0,
+    .maxTessEvaluationImageUniforms = 0,
+    .maxGeometryImageUniforms = 0,
+    .maxFragmentImageUniforms = 8,
+    .maxCombinedImageUniforms = 8,
+    .maxGeometryTextureImageUnits = 16,
+    .maxGeometryOutputVertices = 256,
+    .maxGeometryTotalOutputComponents = 1024,
+    .maxGeometryUniformComponents = 1024,
+    .maxGeometryVaryingComponents = 64,
+    .maxTessControlInputComponents = 128,
+    .maxTessControlOutputComponents = 128,
+    .maxTessControlTextureImageUnits = 16,
+    .maxTessControlUniformComponents = 1024,
+    .maxTessControlTotalOutputComponents = 4096,
+    .maxTessEvaluationInputComponents = 128,
+    .maxTessEvaluationOutputComponents = 128,
+    .maxTessEvaluationTextureImageUnits = 16,
+    .maxTessEvaluationUniformComponents = 1024,
+    .maxTessPatchComponents = 120,
+    .maxPatchVertices = 32,
+    .maxTessGenLevel = 64,
+    .maxViewports = 16,
+    .maxVertexAtomicCounters = 0,
+    .maxTessControlAtomicCounters = 0,
+    .maxTessEvaluationAtomicCounters = 0,
+    .maxGeometryAtomicCounters = 0,
+    .maxFragmentAtomicCounters = 8,
+    .maxCombinedAtomicCounters = 8,
+    .maxAtomicCounterBindings = 1,
+    .maxVertexAtomicCounterBuffers = 0,
+    .maxTessControlAtomicCounterBuffers = 0,
+    .maxTessEvaluationAtomicCounterBuffers = 0,
+    .maxGeometryAtomicCounterBuffers = 0,
+    .maxFragmentAtomicCounterBuffers = 1,
+    .maxCombinedAtomicCounterBuffers = 1,
+    .maxAtomicCounterBufferSize = 16384,
+    .maxTransformFeedbackBuffers = 4,
+    .maxTransformFeedbackInterleavedComponents = 64,
+    .maxCullDistances = 8,
+    .maxCombinedClipAndCullDistances = 8,
+    .maxSamples = 4,
+    .maxMeshOutputVerticesNV = 256,
+    .maxMeshOutputPrimitivesNV = 512,
+    .maxMeshWorkGroupSizeX_NV = 32,
+    .maxMeshWorkGroupSizeY_NV = 1,
+    .maxMeshWorkGroupSizeZ_NV = 1,
+    .maxTaskWorkGroupSizeX_NV = 32,
+    .maxTaskWorkGroupSizeY_NV = 1,
+    .maxTaskWorkGroupSizeZ_NV = 1,
+    .maxMeshViewCountNV = 4,
+    .maxDualSourceDrawBuffersEXT = 1,
+    .limits =
+        TLimits{
+            .nonInductiveForLoops = 1,
+            .whileLoops = 1,
+            .doWhileLoops = 1,
+            .generalUniformIndexing = 1,
+            .generalAttributeMatrixVectorIndexing = 1,
+            .generalVaryingIndexing = 1,
+            .generalSamplerIndexing = 1,
+            .generalVariableIndexing = 1,
+            .generalConstantMatrixVectorIndexing = 1,
+        },
+};
+
+bool InitializeGlslang() {
+    static std::once_flag flag;
+    static bool initialized = false;
+    std::call_once(flag, [] {
+        // InitializeProcess is reference counted, so this coexists with the Vulkan backend.
+        initialized = glslang::InitializeProcess();
+        if (initialized) {
+            std::atexit([] { glslang::FinalizeProcess(); });
+        }
+    });
+    return initialized;
 }
 
-std::string SpirvToMsl(std::span<const u32>, ShaderStage, std::string* error) {
+void SetError(std::string* error, std::string message) {
     if (error) {
-        *error = "SpirvToMsl is a stub";
+        *error = std::move(message);
     }
-    return {};
 }
 
-ShaderCompileResult CompileMsl(const Instance&, std::string_view msl, std::string_view) {
-    return {.function = {}, .msl = std::string{msl}, .error = "CompileMsl is a stub"};
+struct BindingDesc {
+    u32 set;
+    u32 binding;
+    u32 count;
+    u32 msl_buffer;
+    u32 msl_texture;
+    u32 msl_sampler;
+};
+
+// See the table in mtl_shader_util.h. Bindings not used by a shader are ignored by SPIRV-Cross.
+constexpr std::array VertexBindings{
+    BindingDesc{0, 0, 1, ShaderBinding::VSPicaUniforms, 0, 0},
+    BindingDesc{0, 1, 1, ShaderBinding::VSUniforms, 0, 0},
+};
+
+constexpr std::array FragmentBindings{
+    BindingDesc{0, 2, 1, ShaderBinding::FSUniforms, 0, 0},
+    BindingDesc{0, 3, 1, 0, ShaderBinding::LutLF, 0},
+    BindingDesc{0, 4, 1, 0, ShaderBinding::LutRG, 0},
+    BindingDesc{0, 5, 1, 0, ShaderBinding::LutRGBA, 0},
+    BindingDesc{1, 0, 6, 0, ShaderBinding::Tex0, ShaderBinding::Tex0},
+    BindingDesc{1, 1, 1, 0, ShaderBinding::Tex1, ShaderBinding::Tex1},
+    BindingDesc{1, 2, 1, 0, ShaderBinding::Tex2, ShaderBinding::Tex2},
+    BindingDesc{1, 3, 1, 0, ShaderBinding::TexColor, ShaderBinding::TexColor},
+    BindingDesc{2, 0, 1, ShaderBinding::ShadowBufferAtomic, ShaderBinding::ShadowBuffer, 0},
+    BindingDesc{2, 1, 1, 0, ShaderBinding::TexNormal, ShaderBinding::TexNormal},
+};
+
+std::string NSErrorText(NS::Error* error) {
+    if (!error) {
+        return "unknown error";
+    }
+    const NS::String* desc = error->localizedDescription();
+    return desc ? std::string{desc->utf8String()} : std::string{"unknown error"};
 }
 
-ShaderCompileResult CompileFragmentShader(const Instance&, const Pica::Shader::FSConfig&,
-                                          const Pica::Shader::UserConfig&) {
-    return {.function = {}, .msl = {}, .error = "CompileFragmentShader is a stub"};
+} // Anonymous namespace
+
+Pica::Shader::Profile MakeShaderProfile(const Instance& instance) {
+    return Pica::Shader::Profile{
+        .enable_accurate_mul = false,
+        // Explicit locations are required so stage interfaces match by [[user(locnN)]].
+        .has_separable_shaders = true,
+        .has_clip_planes = true,
+        .has_geometry_shader = false,
+        // Metal only has transparent/opaque black and opaque white border colors.
+        .has_custom_border_color = false,
+        // SPIRV-Cross maps SPV_EXT_fragment_shader_interlock to raster order groups.
+        .has_fragment_shader_interlock = instance.SupportsRasterOrderGroups(),
+        .has_fragment_shader_barycentric = false,
+        // MTLBlendOperationMin/Max ignore the factors, like Vulkan.
+        .has_blend_minmax_factor = false,
+        .has_minus_one_to_one_range = false,
+        .has_logic_op = false,
+        .has_gl_ext_framebuffer_fetch = false,
+        .has_gl_arm_framebuffer_fetch = false,
+        .has_gl_nv_fragment_shader_interlock = false,
+        .has_gl_intel_fragment_shader_ordering = false,
+        .has_gl_nv_fragment_shader_barycentric = false,
+        .vk_disable_spirv_optimizer = Settings::values.disable_spirv_optimizer.GetValue(),
+        .vk_use_spirv_generator = Settings::values.spirv_shader_gen.GetValue(),
+        .vk_format_traits = {},
+        // The GLSL generators must emit the Vulkan dialect (descriptor sets) for glslang.
+        .is_vulkan = true,
+        .is_metal = true,
+    };
 }
 
-ShaderCompileResult CompileVertexShader(const Instance&, const Pica::ShaderSetup&,
-                                        const Pica::Shader::Generator::PicaVSConfig&,
-                                        const Pica::Shader::Generator::ExtraVSConfig&) {
-    return {.function = {}, .msl = {}, .error = "CompileVertexShader is a stub"};
+std::vector<u32> CompileGlslToSpirv(std::string_view glsl, ShaderStage stage, std::string* error) {
+    if (!InitializeGlslang()) {
+        SetError(error, "Failed to initialize glslang");
+        return {};
+    }
+
+    const EShMessages messages =
+        static_cast<EShMessages>(EShMsgDefault | EShMsgSpvRules | EShMsgVulkanRules);
+    const EShLanguage lang =
+        stage == ShaderStage::Vertex ? EShLanguage::EShLangVertex : EShLanguage::EShLangFragment;
+    const char* source = glsl.data();
+    const int source_length = static_cast<int>(glsl.size());
+
+    auto shader = std::make_unique<glslang::TShader>(lang);
+    shader->setEnvTarget(glslang::EShTargetSpv,
+                         glslang::EShTargetLanguageVersion::EShTargetSpv_1_3);
+    shader->setStringsWithLengths(&source, &source_length, 1);
+
+    glslang::TShader::ForbidIncluder includer;
+    if (!shader->parse(&DefaultTBuiltInResource, 450, ECoreProfile, false, true, messages,
+                       includer)) {
+        SetError(error, fmt::format("glslang parse failed:\n{}\n{}", shader->getInfoLog(),
+                                    shader->getInfoDebugLog()));
+        return {};
+    }
+
+    auto program = std::make_unique<glslang::TProgram>();
+    program->addShader(shader.get());
+    if (!program->link(messages)) {
+        SetError(error, fmt::format("glslang link failed:\n{}\n{}", program->getInfoLog(),
+                                    program->getInfoDebugLog()));
+        return {};
+    }
+
+    glslang::TIntermediate* intermediate = program->getIntermediate(lang);
+    std::vector<u32> spirv;
+    spv::SpvBuildLogger logger;
+    glslang::SpvOptions options;
+    options.disableOptimizer = Settings::values.disable_spirv_optimizer.GetValue();
+    options.validate = false;
+    options.optimizeSize = true;
+    glslang::GlslangToSpv(*intermediate, spirv, &logger, &options);
+
+    const std::string spv_messages = logger.getAllMessages();
+    if (!spv_messages.empty()) {
+        LOG_DEBUG(Render, "SPIR-V conversion messages: {}", spv_messages);
+    }
+    if (spirv.empty()) {
+        SetError(error, fmt::format("glslang produced no SPIR-V: {}", spv_messages));
+    }
+    return spirv;
 }
 
-ShaderCompileResult CompileTrivialVertexShader(const Instance&, bool) {
-    return {.function = {}, .msl = {}, .error = "CompileTrivialVertexShader is a stub"};
+std::string SpirvToMsl(std::span<const u32> spirv, ShaderStage stage, std::string* error) {
+    if (spirv.empty()) {
+        SetError(error, "Empty SPIR-V module");
+        return {};
+    }
+    try {
+        spirv_cross::CompilerMSL compiler{spirv.data(), spirv.size()};
+
+        spirv_cross::CompilerMSL::Options options;
+        options.platform = spirv_cross::CompilerMSL::Options::macOS;
+        options.set_msl_version(MslMajor, MslMinor);
+        options.texture_buffer_native = true;
+        options.enable_decoration_binding = false;
+        options.argument_buffers = false;
+        options.pad_fragment_output_components = true;
+        options.enable_point_size_builtin = false;
+        // Row alignment (bytes) of the linear r32ui texture backing emulated image atomics.
+        // 256 is a multiple of minimumLinearTextureAlignmentForPixelFormat on every Mac GPU.
+        options.r32ui_linear_texture_alignment = 256;
+        compiler.set_msl_options(options);
+
+        spirv_cross::CompilerGLSL::Options common = compiler.get_common_options();
+        common.vertex.flip_vert_y = false;
+        common.vertex.fixup_clipspace = false;
+        compiler.set_common_options(common);
+
+        const spv::ExecutionModel model = stage == ShaderStage::Vertex
+                                              ? spv::ExecutionModelVertex
+                                              : spv::ExecutionModelFragment;
+        const auto entry_points = compiler.get_entry_points_and_stages();
+        if (entry_points.empty() || entry_points[0].execution_model != model) {
+            SetError(error, "SPIR-V module has no entry point for the requested stage");
+            return {};
+        }
+
+        const std::span<const BindingDesc> bindings =
+            stage == ShaderStage::Vertex ? std::span<const BindingDesc>{VertexBindings}
+                                         : std::span<const BindingDesc>{FragmentBindings};
+        for (const BindingDesc& desc : bindings) {
+            spirv_cross::MSLResourceBinding binding{};
+            binding.stage = model;
+            binding.desc_set = desc.set;
+            binding.binding = desc.binding;
+            binding.count = desc.count;
+            binding.msl_buffer = desc.msl_buffer;
+            binding.msl_texture = desc.msl_texture;
+            binding.msl_sampler = desc.msl_sampler;
+            compiler.add_msl_resource_binding(binding);
+        }
+
+        std::string msl = compiler.compile();
+        if (msl.empty()) {
+            SetError(error, "SPIRV-Cross produced no MSL");
+        }
+        return msl;
+    } catch (const std::exception& e) {
+        SetError(error, fmt::format("SPIRV-Cross failed: {}", e.what()));
+        return {};
+    }
+}
+
+ShaderCompileResult CompileMsl(const Instance& instance, std::string_view msl,
+                               std::string_view entry_point) {
+    ShaderCompileResult result{.function = {}, .msl = std::string{msl}, .error = {}};
+    MTL::Device* device = instance.GetDevice();
+    if (!device) {
+        result.error = "No Metal device";
+        return result;
+    }
+
+    AutoreleasePool pool;
+    Ref<MTL::CompileOptions> options = Adopt(MTL::CompileOptions::alloc()->init());
+    options->setLanguageVersion(MTL::LanguageVersion3_0);
+    // PICA emulation wants IEEE behaviour (NaN/inf handling, no reassociation).
+    options->setFastMathEnabled(false);
+    // The vertex generators mark gl_Position invariant.
+    options->setPreserveInvariance(true);
+
+    NS::Error* error = nullptr;
+    Ref<MTL::Library> library =
+        Adopt(device->newLibrary(MakeNSString(msl), options.get(), &error));
+    if (!library) {
+        result.error = fmt::format("MSL compilation failed: {}", NSErrorText(error));
+        return result;
+    }
+
+    result.function = Adopt(library->newFunction(MakeNSString(entry_point)));
+    if (!result.function) {
+        result.error = fmt::format("MSL library has no function named '{}'", entry_point);
+    }
+    return result;
+}
+
+ShaderCompileResult CompileSpirv(const Instance& instance, std::span<const u32> spirv,
+                                 ShaderStage stage) {
+    std::string error;
+    const std::string msl = SpirvToMsl(spirv, stage, &error);
+    if (msl.empty()) {
+        return {.function = {}, .msl = {}, .error = std::move(error)};
+    }
+    return CompileMsl(instance, msl);
+}
+
+ShaderCompileResult CompileGlsl(const Instance& instance, std::string_view glsl,
+                                ShaderStage stage) {
+    if (glsl.empty()) {
+        return {.function = {}, .msl = {}, .error = "Shader generator returned no code"};
+    }
+    std::string error;
+    const std::vector<u32> spirv = CompileGlslToSpirv(glsl, stage, &error);
+    if (spirv.empty()) {
+        // Keep the GLSL source for diagnostics.
+        return {.function = {}, .msl = std::string{glsl}, .error = std::move(error)};
+    }
+    return CompileSpirv(instance, spirv, stage);
+}
+
+// CompileFragmentShader is defined in mtl_pipeline_cache.cpp: sirit (spv_fs_shader_gen.h) uses
+// SPIRV-Headers' spirv.hpp11 while SPIRV-Cross ships its own spirv.hpp; both declare namespace
+// `spv` behind the same include guard, so they cannot be used in one translation unit.
+
+ShaderCompileResult CompileVertexShader(const Instance& instance, const Pica::ShaderSetup& setup,
+                                        const Pica::Shader::Generator::PicaVSConfig& config,
+                                        const Pica::Shader::Generator::ExtraVSConfig& extra) {
+    if (extra.use_geometry_shader) {
+        return {.function = {}, .msl = {}, .error = "Metal has no geometry shaders"};
+    }
+    return CompileGlsl(instance,
+                       Pica::Shader::Generator::GLSL::GenerateVertexShader(setup, config, extra),
+                       ShaderStage::Vertex);
+}
+
+ShaderCompileResult CompileTrivialVertexShader(const Instance& instance, bool use_clip_planes) {
+    return CompileGlsl(instance,
+                       Pica::Shader::Generator::GLSL::GenerateTrivialVertexShader(use_clip_planes,
+                                                                                  true),
+                       ShaderStage::Vertex);
 }
 
 } // namespace Metal
