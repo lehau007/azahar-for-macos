@@ -66,8 +66,4 @@ bool RasterizerMetal::AccelerateDrawBatch(bool) {
     return false;
 }
 
-bool RasterizerMetal::AccelerateDisplay(const Pica::FramebufferConfig&, PAddr, u32, ScreenInfo&) {
-    return false;
-}
-
 } // namespace Metal

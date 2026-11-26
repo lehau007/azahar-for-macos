@@ -218,6 +218,7 @@ if (ENABLE_METAL)
         renderer_metal/mtl_rasterizer.cpp
         renderer_metal/mtl_rasterizer.h
         renderer_metal/mtl_rasterizer_cache.cpp
+        renderer_metal/mtl_rasterizer_display.cpp
         renderer_metal/mtl_scheduler.cpp
         renderer_metal/mtl_scheduler.h
         renderer_metal/mtl_shader_util.cpp
