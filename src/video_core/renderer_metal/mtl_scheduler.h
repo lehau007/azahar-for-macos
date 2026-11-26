@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <deque>
 #include <functional>
+#include <utility>
+#include <vector>
 #include "common/common_types.h"
 #include "video_core/renderer_metal/mtl_common.h"
 
@@ -67,11 +70,33 @@ public:
     }
 
 private:
+    enum class EncoderType : u32 {
+        None,
+        Blit,
+        Compute,
+        Render,
+    };
+
+    /// Ends the active encoder, signals the current tick and commits the command buffer.
+    void SubmitExecution();
+
+    /// Blocks until the timeline reached `tick`. The tick must have been submitted.
+    void WaitForTick(u64 tick);
+
+    /// Releases the references to submitted command buffers that completed.
+    void PruneSubmitted();
+
+private:
     const Instance& instance;
     Ref<MTL::SharedEvent> timeline;
     Ref<MTL::CommandBuffer> command_buffer;
-    MTL::CommandEncoder* active_encoder{};
+    Ref<MTL::CommandEncoder> active_encoder;
+    EncoderType active_type{EncoderType::None};
     Ref<MTL::RenderPassDescriptor> active_pass;
+    /// Encoders ended during the current command buffer. Kept alive until it is committed so
+    /// that a new encoder never reuses the address of one handed out earlier in the same buffer.
+    std::vector<Ref<MTL::CommandEncoder>> retired_encoders;
+    std::deque<std::pair<u64, Ref<MTL::CommandBuffer>>> submitted;
     u64 current_tick{1};
     std::function<void()> on_submit;
 };
