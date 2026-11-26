@@ -48,6 +48,10 @@ public:
     }
 
 private:
+    /// Waits for the watches of the previous lap that overlap [0, requested_upper_bound).
+    void WaitPendingOperations(u64 requested_upper_bound);
+
+private:
     struct Watch {
         u64 tick{};
         u64 upper_bound{};

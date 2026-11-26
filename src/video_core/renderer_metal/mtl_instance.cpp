@@ -2,40 +2,75 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
-// STUB (Phase 0). Owner: Agent A.
-
 #include "common/logging/log.h"
 #include "video_core/renderer_metal/mtl_instance.h"
 
 namespace Metal {
 
 Instance::Instance() {
-    LOG_CRITICAL(Render, "Metal::Instance is a stub");
+    AutoreleasePool pool;
+    device = Adopt(MTL::CreateSystemDefaultDevice());
+    if (!device) {
+        LOG_CRITICAL(Render, "No Metal device available");
+        return;
+    }
+    queue = Adopt(device->newCommandQueue());
+    if (!queue) {
+        LOG_CRITICAL(Render, "Unable to create a Metal command queue");
+        device.reset();
+        return;
+    }
+    queue->setLabel(MakeNSString("Azahar command queue"));
+    LOG_INFO(Render, "Metal device: {}", GetDeviceName());
 }
 
-Instance::~Instance() = default;
+Instance::~Instance() {
+    // Tearing down the queue and device may autorelease objects.
+    AutoreleasePool pool;
+    queue.reset();
+    device.reset();
+}
 
 std::string Instance::GetDeviceName() const {
-    return {};
+    if (!device) {
+        return {};
+    }
+    AutoreleasePool pool;
+    const NS::String* name = device->name();
+    return name ? std::string{name->utf8String()} : std::string{};
 }
 
 bool Instance::IsAppleSilicon() const {
-    return false;
+    return device && device->supportsFamily(MTL::GPUFamilyApple7);
 }
 
 bool Instance::SupportsFramebufferFetch() const {
-    return false;
+    // Programmable blending ([[color(n)]] inputs) is available on every Apple GPU family.
+    return device && device->supportsFamily(MTL::GPUFamilyApple1);
 }
 
 bool Instance::SupportsRasterOrderGroups() const {
-    return false;
+    return device && device->rasterOrderGroupsSupported();
 }
 
 bool Instance::SupportsTextureAtomics() const {
+    if (!device) {
+        return false;
+    }
+    // Atomic functions on textures require MSL 3.1 (macOS 14) and an Apple6+ or Mac2 GPU.
+    if (__builtin_available(macOS 14.0, iOS 17.0, *)) {
+        return device->supportsFamily(MTL::GPUFamilyApple6) ||
+               device->supportsFamily(MTL::GPUFamilyMac2);
+    }
     return false;
 }
 
 u32 Instance::GetBufferOffsetAlignment() const {
+    // Apple GPUs need buffer offsets aligned to the largest vector type in the constant address
+    // space (16 bytes); other macOS GPUs require 256 bytes.
+    if (device && device->supportsFamily(MTL::GPUFamilyApple1)) {
+        return 16;
+    }
     return 256;
 }
 
