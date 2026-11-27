@@ -133,10 +133,15 @@ private:
 
     // ---- Feature hooks (fill in, keep small) ----
 
-    /// Agent E: texture units 0-2 (2D, cube, shadow), tex_color, custom normal maps, with
-    /// feedback-loop handling (texture == color attachment). Currently binds dummies matching
-    /// the texture types the fragment shader declares.
+    /// Agent E: texture units 0-2 (2D, cube, shadow) and custom normal maps, with
+    /// feedback-loop handling (texture == color attachment: a copy is sampled). Slots of
+    /// disabled units hold dummies matching the texture types the fragment shader declares.
     void SyncTextureUnits(const Framebuffer& framebuffer);
+
+    /// SyncTextureUnits helpers: one 2D unit, and the cube map of unit 0.
+    void BindTextureUnit(const Pica::TexturingRegs::FullTextureConfig& texture, u32 unit,
+                         const MTL::Texture* color_attachment);
+    void BindTextureCube(const Pica::TexturingRegs::FullTextureConfig& texture);
 
     /// Agent F: Shadow2D / ShadowCube textures on unit 0 (r32uint views of the surfaces).
     /// Called by SyncTextureUnits.

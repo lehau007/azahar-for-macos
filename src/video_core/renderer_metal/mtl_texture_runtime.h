@@ -135,6 +135,10 @@ public:
     /// r32uint view used for shadow rendering (atomics).
     [[nodiscard]] MTL::Texture* StorageView() noexcept;
 
+    /// Copy of the current texture (all levels), refreshed on every call. Used to sample a
+    /// surface that is also the render target.
+    [[nodiscard]] MTL::Texture* CopyTexture();
+
     [[nodiscard]] u32 GetResScale() const noexcept {
         return res_scale;
     }

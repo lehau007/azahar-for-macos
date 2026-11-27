@@ -444,6 +444,51 @@ void FragmentModule::AppendAlphaCombiner(Pica::TexturingRegs::TevStageConfig::Op
     out += fmt::format("clamp({}, 0.0, 1.0)", get_combiner());
 }
 
+void FragmentModule::AppendMetalCombiner(Pica::TexturingRegs::TevStageConfig::Operation operation,
+                                         std::string_view inputs, std::string_view int_type,
+                                         std::string_view float_type) {
+    using Operation = Pica::TexturingRegs::TevStageConfig::Operation;
+    // The PICA combiners work on 8-bit integers and truncate divisions (see
+    // SwRenderer::ColorCombine); float math rounds and the stage scales amplify the difference.
+    const auto input = [&](u32 i) {
+        return fmt::format("{}(round({}_{} * 255.0))", int_type, inputs, i);
+    };
+    const std::string a = input(1);
+    const std::string b = input(2);
+    const std::string c = input(3);
+    const std::string result = [&]() -> std::string {
+        switch (operation) {
+        case Operation::Replace:
+            return a;
+        case Operation::Modulate:
+            return fmt::format("{} * {} / 255", a, b);
+        case Operation::Add:
+            return fmt::format("{} + {}", a, b);
+        case Operation::AddSigned:
+            return fmt::format("{} + {} - 128", a, b);
+        case Operation::Lerp:
+            return fmt::format("({0} * {2} + {1} * (255 - {2})) / 255", a, b, c);
+        case Operation::Subtract:
+            return fmt::format("{} - {}", a, b);
+        case Operation::MultiplyThenAdd:
+            return fmt::format("({} * {} + 255 * {}) / 255", a, b, c);
+        case Operation::AddThenMultiply:
+            return fmt::format("min({} + {}, {}(255)) * {} / 255", a, b, int_type, c);
+        case Operation::Dot3_RGB:
+        case Operation::Dot3_RGBA:
+            if (int_type == "ivec3") {
+                return fmt::format("ivec3(tev_dot3({}, {}))", a, b);
+            }
+            [[fallthrough]];
+        default:
+            LOG_CRITICAL(Render, "Unknown combiner operation: {}", operation);
+            return fmt::format("{}(0)", int_type);
+        }
+    }();
+    out += fmt::format("{0}(clamp({1}, {2}(0), {2}(255))) * (1.0 / 255.0)", float_type, result,
+                       int_type);
+}
+
 void FragmentModule::WriteAlphaTestCondition(FramebufferRegs::CompareFunc func) {
     const auto get_cond = [func]() -> std::string {
         using CompareFunc = Pica::FramebufferRegs::CompareFunc;
@@ -482,9 +527,15 @@ void FragmentModule::WriteTevStage(u32 index) {
         AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
 
         // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
-        out += fmt::format(";\nvec3 color_output_{} = byteround(", index);
-        AppendColorCombiner(stage.color_op);
-        out += ");\n";
+        if (profile.is_metal) {
+            out += fmt::format(";\nvec3 color_output_{} = ", index);
+            AppendMetalCombiner(stage.color_op, "color_results", "ivec3", "vec3");
+            out += ";\n";
+        } else {
+            out += fmt::format(";\nvec3 color_output_{} = byteround(", index);
+            AppendColorCombiner(stage.color_op);
+            out += ");\n";
+        }
 
         if (stage.color_op == Pica::TexturingRegs::TevStageConfig::Operation::Dot3_RGBA) {
             // result of Dot3_RGBA operation is also placed to the alpha component
@@ -497,9 +548,15 @@ void FragmentModule::WriteTevStage(u32 index) {
             out += ";\nalpha_results_3 = ";
             AppendAlphaModifier(stage.alpha_modifier3, stage.alpha_source3, index);
 
-            out += fmt::format(";\nfloat alpha_output_{} = byteround(", index);
-            AppendAlphaCombiner(stage.alpha_op);
-            out += ");\n";
+            if (profile.is_metal) {
+                out += fmt::format(";\nfloat alpha_output_{} = ", index);
+                AppendMetalCombiner(stage.alpha_op, "alpha_results", "int", "float");
+                out += ";\n";
+            } else {
+                out += fmt::format(";\nfloat alpha_output_{} = byteround(", index);
+                AppendAlphaCombiner(stage.alpha_op);
+                out += ");\n";
+            }
         }
 
         out += fmt::format("combiner_output = vec4("
@@ -1646,6 +1703,34 @@ uvec2 DecodeShadow(uint pixel) {
     return uvec2(pixel >> 8, pixel & 0xFFu);
 }
 )";
+
+    if (profile.is_metal) {
+        // Dot product of the Dot3 combiner operations.
+        out += R"(
+int tev_dot3(ivec3 a, ivec3 b) {
+    ivec3 d = ((a * 2 - 255) * (b * 2 - 255) + 128) / 256;
+    return d.x + d.y + d.z;
+}
+)";
+    }
+
+    if (profile.is_metal && user.texel_expansion != 0) {
+        // Metal samples packed 5/6-bit channels as c / 31 or c / 63, the PICA expands them to
+        // 8 bits by bit replication.
+        out += R"(
+vec4 expand_rgb565(vec4 texel) {
+    uvec3 q = uvec3(round(texel.rgb * vec3(31.0, 63.0, 31.0)));
+    q = (q << uvec3(3u, 2u, 3u)) | (q >> uvec3(2u, 4u, 2u));
+    return vec4(vec3(q) / 255.0, texel.a);
+}
+
+vec4 expand_rgb5a1(vec4 texel) {
+    uvec3 q = uvec3(round(texel.rgb * 31.0));
+    q = (q << uvec3(3u)) | (q >> uvec3(2u));
+    return vec4(vec3(q) / 255.0, texel.a);
+}
+)";
+    }
 }
 
 void FragmentModule::DefineLightingHelpers() {
@@ -1929,6 +2014,55 @@ vec4 shadowTextureCube(vec2 uv, float w) {
     }
 }
 
+std::string FragmentModule::WriteMetalTexCoordWrap(u32 texture_unit, const std::string& coord) {
+    using TextureType = TexturingRegs::TextureConfig::TextureType;
+    using WrapMode = TexturingRegs::TextureConfig::WrapMode;
+    const TextureType type =
+        texture_unit == 0 ? config.texture.texture0_type.Value() : TextureType::Texture2D;
+    // Cube lookups use a direction, wrap modes do not apply to it.
+    if (type == TextureType::TextureCube || type == TextureType::ShadowCube) {
+        return coord;
+    }
+
+    const bool projected = type == TextureType::Projection2D;
+    const std::string uv = projected ? fmt::format("({} / texcoord0_w)", coord) : coord;
+    const auto& border = config.texture.texture_border_color[texture_unit];
+    const std::array enable_border{border.enable_s != 0, border.enable_t != 0};
+    const std::array modes{config.texture.requested_wrap[texture_unit].s,
+                           config.texture.requested_wrap[texture_unit].t};
+    constexpr std::array<char, 2> axes{'x', 'y'};
+
+    // ClampToEdge2 and ClampToBorder2 repeat negative coordinates; positive ones clamp to the
+    // edge (done by the sampler) or return the border color. Metal samplers cannot express
+    // that, so it is done here.
+    const auto is_half_repeat = [](WrapMode mode) {
+        return mode == WrapMode::ClampToEdge2 || mode == WrapMode::ClampToBorder2;
+    };
+    for (u32 axis = 0; axis < 2; ++axis) {
+        if (enable_border[axis]) {
+            out += fmt::format("if ({0}.{1} < 0 || {0}.{1} > 1) {{\n"
+                               "return tex_border_color[{2}];\n}}\n",
+                               uv, axes[axis], texture_unit);
+        } else if (modes[axis] == WrapMode::ClampToBorder2) {
+            out += fmt::format("if ({}.{} > 1) {{\nreturn tex_border_color[{}];\n}}\n", uv,
+                               axes[axis], texture_unit);
+        }
+    }
+    if (type != TextureType::Texture2D ||
+        (!is_half_repeat(modes[0]) && !is_half_repeat(modes[1]))) {
+        return coord;
+    }
+
+    out += fmt::format("vec2 wrapped = {};\n", coord);
+    for (u32 axis = 0; axis < 2; ++axis) {
+        if (is_half_repeat(modes[axis])) {
+            out += fmt::format("if (wrapped.{0} < 0) {{\nwrapped.{0} = fract(wrapped.{0});\n}}\n",
+                               axes[axis]);
+        }
+    }
+    return "wrapped";
+}
+
 void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
     out += fmt::format("vec4 sampleTexUnit{}() {{\n", texture_unit);
     if (texture_unit == 0 &&
@@ -1937,7 +2071,15 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         return;
     }
 
-    if (texture_unit < 3) {
+    // Coordinate of the 2D lookups (the LOD is always computed from the interpolated one).
+    std::string coord =
+        fmt::format("texcoord{}", texture_unit == 2 && config.texture.texture2_use_coord1
+                                      ? 1
+                                      : texture_unit);
+
+    if (texture_unit < 3 && profile.is_metal) {
+        coord = WriteMetalTexCoordWrap(texture_unit, coord);
+    } else if (texture_unit < 3) {
         const u32 texcoord_num =
             texture_unit == 2 && config.texture.texture2_use_coord1 ? 1 : texture_unit;
         if (config.texture.texture_border_color[texture_unit].enable_s) {
@@ -1958,19 +2100,40 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         }
     }
 
+    // Applied to the texel of the color lookups (empty for every host but Metal).
+    std::string_view expand_open;
+    std::string_view expand_close;
+    if (profile.is_metal && texture_unit < 3) {
+        switch (user.GetTexelExpansion(texture_unit)) {
+        case UserConfig::TexelExpansion::RGB565:
+            expand_open = "expand_rgb565(";
+            expand_close = ")";
+            break;
+        case UserConfig::TexelExpansion::RGB5A1:
+            expand_open = "expand_rgb5a1(";
+            expand_close = ")";
+            break;
+        default:
+            break;
+        }
+    }
+
     switch (texture_unit) {
     case 0:
         switch (config.texture.texture0_type) {
         case TexturingRegs::TextureConfig::Texture2D:
-            out += "return textureLod(tex0, texcoord0, getLod(texcoord0 * "
-                   "vec2(textureSize(tex0, 0))) + tex_lod_bias[0]);";
+            out += fmt::format("return {}textureLod(tex0, {}, getLod(texcoord0 * "
+                               "vec2(textureSize(tex0, 0))) + tex_lod_bias[0]){};",
+                               expand_open, coord, expand_close);
             break;
         case TexturingRegs::TextureConfig::Projection2D:
             // TODO (wwylele): find the exact LOD formula for projection texture
-            out += "return textureProj(tex0, vec3(texcoord0, texcoord0_w));";
+            out += fmt::format("return {}textureProj(tex0, vec3(texcoord0, texcoord0_w)){};",
+                               expand_open, expand_close);
             break;
         case TexturingRegs::TextureConfig::TextureCube:
-            out += "return texture(tex0, vec3(texcoord0, texcoord0_w));";
+            out += fmt::format("return {}texture(tex0, vec3(texcoord0, texcoord0_w)){};",
+                               expand_open, expand_close);
             break;
         case TexturingRegs::TextureConfig::Shadow2D:
             out += "return shadowTexture(texcoord0, texcoord0_w);";
@@ -1987,16 +2150,19 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         }
         break;
     case 1:
-        out += "return textureLod(tex1, texcoord1, getLod(texcoord1 * vec2(textureSize(tex1, "
-               "0))) + tex_lod_bias[1]);";
+        out += fmt::format("return {}textureLod(tex1, {}, getLod(texcoord1 * "
+                           "vec2(textureSize(tex1, 0))) + tex_lod_bias[1]){};",
+                           expand_open, coord, expand_close);
         break;
     case 2:
         if (config.texture.texture2_use_coord1) {
-            out += "return textureLod(tex2, texcoord1, getLod(texcoord1 * "
-                   "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);";
+            out += fmt::format("return {}textureLod(tex2, {}, getLod(texcoord1 * "
+                               "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]){};",
+                               expand_open, coord, expand_close);
         } else {
-            out += "return textureLod(tex2, texcoord2, getLod(texcoord2 * "
-                   "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);";
+            out += fmt::format("return {}textureLod(tex2, {}, getLod(texcoord2 * "
+                               "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]){};",
+                               expand_open, coord, expand_close);
         }
         break;
     case 3:

@@ -197,16 +197,18 @@ inline MTL::SamplerMipFilter TextureMipFilterMode(
     }
 }
 
-/// Metal has no custom border colors: ClampToBorder samples transparent black here and the
-/// shader is expected to substitute the PICA border color.
+/// Metal has no custom border colors: the fragment shader substitutes the PICA border color for
+/// coordinates outside the texture. The sampler border color only matters for linear filtering at
+/// the edge (see Sampler). ClampToEdge2 / ClampToBorder2 repeat negative coordinates, which the
+/// shader emulates, and clamp positive ones.
 inline MTL::SamplerAddressMode WrapMode(Pica::TexturingRegs::TextureConfig::WrapMode mode) {
     using WrapMode = Pica::TexturingRegs::TextureConfig::WrapMode;
     switch (mode) {
     case WrapMode::ClampToEdge:
     case WrapMode::ClampToEdge2:
+    case WrapMode::ClampToBorder2:
         return MTL::SamplerAddressModeClampToEdge;
     case WrapMode::ClampToBorder:
-    case WrapMode::ClampToBorder2:
         return MTL::SamplerAddressModeClampToBorderColor;
     case WrapMode::Repeat:
     case WrapMode::Repeat2:
