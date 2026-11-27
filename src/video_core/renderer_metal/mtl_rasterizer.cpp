@@ -5,6 +5,7 @@
 // Owner: Agent D (core draw path), Agents E/F (feature sections, see the hooks at the end).
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 #include "common/alignment.h"
@@ -17,6 +18,7 @@
 #include "video_core/renderer_metal/mtl_rasterizer.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
 #include "video_core/shader/generator/pica_fs_config.h"
+#include "video_core/texture/texture_decode.h"
 
 namespace Metal {
 
@@ -783,36 +785,194 @@ void RasterizerMetal::SyncTextureUnits(const Framebuffer& framebuffer) {
             res_cache.GetSurface(VideoCore::NULL_SURFACE_CUBE_ID).Texture();
         break;
     case TextureType::Shadow2D:
-        fragment_resources.textures[ShaderBinding::Tex0] = dummy_uint_texture.get();
-        break;
     case TextureType::ShadowCube:
-        for (u32 face = 0; face < 6; ++face) {
-            fragment_resources.textures[ShaderBinding::Tex0 + face] = dummy_uint_texture.get();
-        }
+        SyncShadowTextureUnit0();
         break;
     default:
         break;
     }
 }
 
+void RasterizerMetal::SyncShadowTextureUnit0() {
+    using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
+    using CubeFace = Pica::TexturingRegs::CubeFace;
+
+    const auto texture = regs.texturing.GetTextures()[0];
+    const bool is_cube = texture.config.type.Value() == TextureType::ShadowCube;
+
+    // The fragment shader declares tex0 as usampler2D (ShadowCube: six of them) and only does
+    // texel fetches, so the samplers stay the null sampler.
+    const u32 num_faces = is_cube ? 6 : 1;
+    for (u32 face = 0; face < num_faces; ++face) {
+        fragment_resources.textures[ShaderBinding::Tex0 + face] = dummy_uint_texture.get();
+    }
+    if (!texture.enabled) {
+        return;
+    }
+
+    // Binds the r32uint view of a surface. The view stays valid for the draw even if later
+    // lookups reallocate the surface slots, as it is a separate Metal object.
+    const auto bind = [this](u32 index, Surface& surface) {
+        surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+        if (MTL::Texture* view = surface.StorageView()) {
+            fragment_resources.textures[ShaderBinding::Tex0 + index] = view;
+        } else {
+            LOG_ERROR(Render, "Shadow texture has no r32uint view");
+        }
+    };
+
+    if (!is_cube) {
+        bind(0, res_cache.GetTextureSurface(texture));
+        return;
+    }
+
+    auto info = Pica::Texture::TextureInfo::FromPicaRegister(texture.config, texture.format);
+    constexpr std::array faces = {
+        CubeFace::PositiveX, CubeFace::NegativeX, CubeFace::PositiveY,
+        CubeFace::NegativeY, CubeFace::PositiveZ, CubeFace::NegativeZ,
+    };
+    for (const CubeFace face : faces) {
+        info.physical_address = regs.texturing.GetCubePhysicalAddress(face);
+        const VideoCore::SurfaceId surface_id = res_cache.GetTextureSurface(info);
+        bind(static_cast<u32>(face), res_cache.GetSurface(surface_id));
+    }
+}
+
 void RasterizerMetal::SyncUtilityTextures(const Framebuffer& framebuffer) {
-    // TODO(Agent F): shadow reading (storage view of the shadow texture).
-    if (regs.framebuffer.IsShadowRendering() && framebuffer.Attachment(SurfaceType::Color)) {
-        fragment_resources.textures[ShaderBinding::ShadowBuffer] =
-            framebuffer.Attachment(SurfaceType::Color);
+    // Shadow reading goes through the texture units (see SyncShadowTextureUnit0): the generated
+    // shaders only declare shadow_buffer for shadow rendering, where it is the r32uint view of
+    // the color buffer (framebuffer attachment 0).
+    if (!regs.framebuffer.IsShadowRendering()) {
+        return;
+    }
+    // Without raster order groups the shader would use emulated atomics on a linear texture,
+    // which is not implemented (every Apple GPU has raster order groups).
+    if (!instance.SupportsRasterOrderGroups()) {
+        LOG_ERROR(Render, "Shadow rendering requires raster order groups");
+    }
+    if (MTL::Texture* view = framebuffer.Attachment(SurfaceType::Color)) {
+        fragment_resources.textures[ShaderBinding::ShadowBuffer] = view;
     }
 }
 
 void RasterizerMetal::SyncLightingLuts() {
-    // TODO(Agent F): upload pica.lighting.luts / pica.fog.lut into texture_lf_buffer (RG32Float:
-    // value, difference) and set fs_data.lighting_lut_offset / fog_lut_offset in texels, like
-    // RasterizerVulkan::SyncAndUploadLUTsLF.
+    const bool uses_lighting = !regs.lighting.disable;
+    const bool uses_fog = regs.texturing.fog_mode == Pica::TexturingRegs::FogMode::Fog;
+    if (!uses_lighting && !uses_fog) {
+        // The dirty bits are kept: the first draw that needs the tables uploads them.
+        return;
+    }
+    // A committed stream buffer range is only guaranteed to stay intact for the tick it was
+    // committed in, so everything is uploaded again in a new tick.
+    if (lf_lut_tick == scheduler.CurrentTick() && !pica.lighting.lut_dirty && !pica.fog.lut_dirty) {
+        return;
+    }
+
+    constexpr u32 max_size = sizeof(Common::Vec2f) * 256 * Pica::LightingRegs::NumLightingSampler +
+                             sizeof(Common::Vec2f) * 128; // fog
+    auto [buffer, offset, invalidate] = texture_lf_buffer.Map(max_size, sizeof(Common::Vec4f));
+
+    // Map() may have submitted the command buffer, so the tick is checked after it.
+    if (invalidate || lf_lut_tick != scheduler.CurrentTick()) {
+        pica.lighting.lut_dirty = pica.lighting.LutAllDirty;
+        pica.fog.lut_dirty = true;
+    }
+
+    u32 bytes_used = 0;
+    const auto upload = [&, buffer = buffer, offset = offset](const auto& lut) {
+        auto* data = reinterpret_cast<Common::Vec2f*>(buffer + bytes_used);
+        for (std::size_t i = 0; i < lut.size(); i++) {
+            data[i] = {lut[i].ToFloat(), lut[i].DiffToFloat()};
+        }
+        const int lut_offset = static_cast<int>((offset + bytes_used) / sizeof(Common::Vec2f));
+        bytes_used += static_cast<u32>(lut.size() * sizeof(Common::Vec2f));
+        fs_data_dirty = true;
+        return lut_offset;
+    };
+
+    while (pica.lighting.lut_dirty) {
+        const u32 index = std::countr_zero(pica.lighting.lut_dirty);
+        pica.lighting.lut_dirty &= ~(1u << index);
+        fs_data.lighting_lut_offset[index / 4][index % 4] = upload(pica.lighting.luts[index]);
+    }
+    if (pica.fog.lut_dirty) {
+        fs_data.fog_lut_offset = upload(pica.fog.lut);
+        pica.fog.lut_dirty = false;
+    }
+
+    texture_lf_buffer.Commit(bytes_used);
+    lf_lut_tick = scheduler.CurrentTick();
 }
 
 void RasterizerMetal::SyncProcTexLuts() {
-    // TODO(Agent F): upload the proctex noise/color map/alpha map (RG32Float) and color/diff
-    // (RGBA32Float) tables into texture_buffer and set the fs_data offsets, like
-    // RasterizerVulkan::SyncAndUploadLUTs.
+    if (!regs.texturing.main_config.texture3_enable) {
+        return;
+    }
+    auto& proctex = pica.proctex;
+    // See SyncLightingLuts about ticks.
+    if (proctex_lut_tick == scheduler.CurrentTick() && !proctex.table_dirty) {
+        return;
+    }
+
+    constexpr u32 max_size = sizeof(Common::Vec2f) * 128 * 3 + // noise, color map, alpha map
+                             sizeof(Common::Vec4f) * 256 +     // color
+                             sizeof(Common::Vec4f) * 256;      // color difference
+    auto [buffer, offset, invalidate] = texture_buffer.Map(max_size, sizeof(Common::Vec4f));
+
+    if (invalidate || proctex_lut_tick != scheduler.CurrentTick()) {
+        proctex.table_dirty = proctex.TableAllDirty;
+    }
+
+    u32 bytes_used = 0;
+    // Noise, color map and alpha map tables (RG32Float texels).
+    const auto upload_values = [&, buffer = buffer, offset = offset](const auto& lut,
+                                                                     int& lut_offset) {
+        auto* data = reinterpret_cast<Common::Vec2f*>(buffer + bytes_used);
+        for (std::size_t i = 0; i < lut.size(); i++) {
+            data[i] = {lut[i].ToFloat(), lut[i].DiffToFloat()};
+        }
+        lut_offset = static_cast<int>((offset + bytes_used) / sizeof(Common::Vec2f));
+        bytes_used += static_cast<u32>(lut.size() * sizeof(Common::Vec2f));
+        fs_data_dirty = true;
+    };
+    // Color and color difference tables (RGBA32Float texels).
+    const auto upload_colors = [&, buffer = buffer, offset = offset](const auto& lut,
+                                                                     int& lut_offset) {
+        bytes_used = Common::AlignUp<u32>(bytes_used, sizeof(Common::Vec4f));
+        auto* data = reinterpret_cast<Common::Vec4f*>(buffer + bytes_used);
+        for (std::size_t i = 0; i < lut.size(); i++) {
+            data[i] = lut[i].ToVector() / 255.0f;
+        }
+        lut_offset = static_cast<int>((offset + bytes_used) / sizeof(Common::Vec4f));
+        bytes_used += static_cast<u32>(lut.size() * sizeof(Common::Vec4f));
+        fs_data_dirty = true;
+    };
+
+    if (proctex.noise_lut_dirty) {
+        upload_values(proctex.noise_table, fs_data.proctex_noise_lut_offset);
+    }
+    if (proctex.color_map_dirty) {
+        upload_values(proctex.color_map_table, fs_data.proctex_color_map_offset);
+    }
+    if (proctex.alpha_map_dirty) {
+        upload_values(proctex.alpha_map_table, fs_data.proctex_alpha_map_offset);
+    }
+    if (proctex.color_lut_dirty) {
+        upload_colors(proctex.color_table, fs_data.proctex_lut_offset);
+    }
+    if (proctex.color_diff_lut_dirty) {
+        upload_colors(proctex.color_diff_table, fs_data.proctex_diff_lut_offset);
+    }
+    proctex.table_dirty = 0;
+
+    texture_buffer.Commit(bytes_used);
+    proctex_lut_tick = scheduler.CurrentTick();
+
+    // Mapping this buffer may have submitted the command buffer after the lighting tables were
+    // committed: upload those again in the tick of the draw.
+    if (lf_lut_tick != proctex_lut_tick) {
+        SyncLightingLuts();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
