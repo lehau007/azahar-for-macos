@@ -172,5 +172,18 @@ Phase 3, D and G (done, merged, re-verified including under the Metal validation
   bit, its fill-rule bias moves D24 depth by up to ~31 LSB, and values at exactly x.5 round
   either way.
 
-Next: E (texturing/TEV: `[t5tex]`, `[t6][tex]`) and F (`[t5light]`, `[t5fog]`, `[t5proctex]`,
-`[t5shadow]`); their hooks are at the end of `mtl_rasterizer.cpp`.
+Phase 3, E and F (done, merged): all `[metal]` tests pass (115 cases), also under the Metal
+validation layer; the existing suite is unchanged (63 passed, 5 skipped).
+- E: texturing, wrap/border emulation, integer TEV combiners, feedback loops (sampled copy).
+- F: lighting, fog, procedural texture LUTs, shadow rendering and sampling.
+- More oracle limits: the software rasterizer truncates negative texel coordinates toward zero
+  (the Metal renderer floors, like the GL/Vulkan backends; real hardware behaviour unverified)
+  and samples shadow maps without PCF.
+
+Known gaps, not covered by tests: CAMetalLayer presentation with a real window, stereo modes,
+custom normal maps, feedback loops, ShadowCube, MSAA (draws single sampled), gas mode. A rare
+case can overwrite LUT data before the GPU reads it (vertex upload submitting the command
+buffer after the LUT upload).
+
+Next (phase 4): Qt frontend option to select Metal, T8 (CiTrace replay, needs game traces),
+performance measurement (shader compile times in particular).
