@@ -155,7 +155,9 @@ public:
     }
 
 public:
-    Uniforms uniforms;
+    // Must be initialized: with garbage in the bool uniforms the compiler's code for
+    // `uniforms_dirty |= prev != bit` stores a value that is neither 0 nor 1 into uniforms_dirty.
+    Uniforms uniforms{};
     PackedAttribute uniform_queue;
     u32 entry_point{};
     const void* cached_shader{};
