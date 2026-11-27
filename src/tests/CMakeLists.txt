@@ -50,6 +50,7 @@ if (ENABLE_METAL)
         video_core/metal/t5_texturing.cpp
         video_core/metal/t6_cache_coherence.cpp
         video_core/metal/t7_present.cpp
+        video_core/metal/t8_game_run.cpp
     )
     target_link_libraries(tests PRIVATE lodepng tsl::robin_map)
     target_include_directories(tests PRIVATE ${PROJECT_SOURCE_DIR}/src)

@@ -185,5 +185,18 @@ custom normal maps, feedback loops, ShadowCube, MSAA (draws single sampled), gas
 case can overwrite LUT data before the GPU reads it (vertex upload submitting the command
 buffer after the LUT upload).
 
-Next (phase 4): Qt frontend option to select Metal, T8 (CiTrace replay, needs game traces),
-performance measurement (shader compile times in particular).
+Phase 4 (in progress):
+- Qt: Metal is selectable. Build used here (Homebrew FFmpeg headers shadow the bundled fmt and
+  OpenSSL, hence the two OFF flags):
+  `cmake -S . -B build-qt -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_QT=ON
+  -DENABLE_METAL=ON -DENABLE_FFMPEG=OFF -DENABLE_WEB_SERVICE=OFF` then
+  `cmake --build build-qt --target citra_meta`.
+- `t8_game_run.cpp`: hidden tool that boots a game headless, presses A, dumps the LCDs at fixed
+  frames and times them (environment variables in the file header). Runs are reproducible
+  (`deterministic_async_operations`), so the same backend gives identical images.
+- Fixed with it: uninitialized `ShaderSetup::uniforms` (upstream code) made some sessions show
+  only the clear color. When something is intermittent, run with `MallocScribble=1`.
+- Observed: shader compilation causes stalls of up to ~1.4 s the first time (up to ~125 ms with
+  a warm macOS shader cache). Not addressed yet.
+- Open: the software renderer stopped making progress at about frame 2700 in one deterministic
+  run (not investigated; see the next runs). CiTrace replay (T8) not started.
