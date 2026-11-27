@@ -90,6 +90,10 @@ private:
     void DefineProcTexSampler();
     void DefineTexUnitSampler(u32 i);
 
+    /// Metal: writes the border color / wrap mode emulation of a texture unit and returns the
+    /// name of the coordinate its 2D lookup has to use.
+    std::string WriteMetalTexCoordWrap(u32 texture_unit, const std::string& coord);
+
 private:
     FSConfig config;
     const UserConfig& user;

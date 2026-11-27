@@ -475,6 +475,23 @@ MTL::Texture* Surface::StorageView() noexcept {
     return storage_view.get();
 }
 
+MTL::Texture* Surface::CopyTexture() {
+    MTL::Texture* source = Texture();
+    if (!source) {
+        return nullptr;
+    }
+    AutoreleasePool pool;
+    Ref<MTL::Texture>& copy = textures[Type::Copy];
+    if (!copy) {
+        copy = runtime->CreateTexture(static_cast<u32>(source->width()),
+                                      static_cast<u32>(source->height()), levels, texture_type,
+                                      source->pixelFormat(), 1, DebugName(res_scale != 1));
+    }
+    // Ends the render pass that wrote the source, so the copy sees those draws.
+    runtime->scheduler.GetBlitEncoder()->copyFromTexture(source, copy.get());
+    return copy.get();
+}
+
 void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
                      const VideoCore::StagingData& staging) {
     AutoreleasePool pool;
@@ -730,7 +747,11 @@ Sampler::Sampler(TextureRuntime& runtime, const VideoCore::SamplerParams& params
     desc->setMipFilter(PicaToMTL::TextureMipFilterMode(params.mip_filter));
     desc->setSAddressMode(PicaToMTL::WrapMode(params.wrap_s));
     desc->setTAddressMode(PicaToMTL::WrapMode(params.wrap_t));
-    desc->setBorderColor(MTL::SamplerBorderColorTransparentBlack);
+    // Use the exact PICA border color when Metal has it (RGBA, red in the low byte).
+    desc->setBorderColor(params.border_color == 0xFF000000 ? MTL::SamplerBorderColorOpaqueBlack
+                         : params.border_color == 0xFFFFFFFF
+                             ? MTL::SamplerBorderColorOpaqueWhite
+                             : MTL::SamplerBorderColorTransparentBlack);
     desc->setLodMinClamp(static_cast<float>(params.lod_min));
     desc->setLodMaxClamp(static_cast<float>(std::max(params.lod_min, params.lod_max)));
     sampler = Adopt(runtime.GetInstance().GetDevice()->newSamplerState(desc));

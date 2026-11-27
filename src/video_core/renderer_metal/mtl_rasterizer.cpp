@@ -11,12 +11,14 @@
 #include "common/literals.h"
 #include "common/logging/log.h"
 #include "common/microprofile.h"
+#include "common/settings.h"
 #include "core/memory.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_metal/mtl_instance.h"
 #include "video_core/renderer_metal/mtl_rasterizer.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
 #include "video_core/shader/generator/pica_fs_config.h"
+#include "video_core/texture/texture_decode.h"
 
 namespace Metal {
 
@@ -39,6 +41,34 @@ bool HasStencil(MTL::PixelFormat format) {
     return format == MTL::PixelFormatDepth32Float_Stencil8 ||
            format == MTL::PixelFormatDepth24Unorm_Stencil8 ||
            format == MTL::PixelFormatX32_Stencil8 || format == MTL::PixelFormatStencil8;
+}
+
+/// Metal samples the packed 5/6-bit host formats as c / (2^n - 1) while the PICA expands them by
+/// bit replication: tells the shader to do the latter. Only for point sampling, filtered texels
+/// cannot be mapped back (they stay within one LSB).
+Pica::Shader::UserConfig::TexelExpansion GetTexelExpansion(
+    const MTL::Texture* texture, const Pica::TexturingRegs::TextureConfig& config) {
+    using Expansion = Pica::Shader::UserConfig::TexelExpansion;
+    using TextureFilter = Pica::TexturingRegs::TextureConfig::TextureFilter;
+    // Same override as RasterizerCache::GetSampler.
+    const auto sampling = Settings::values.texture_sampling.GetValue();
+    const bool point_sampled =
+        sampling == Settings::TextureSampling::NearestNeighbor ||
+        (sampling != Settings::TextureSampling::Linear &&
+         config.mag_filter == TextureFilter::Nearest &&
+         config.min_filter == TextureFilter::Nearest &&
+         (config.mip_filter == TextureFilter::Nearest || config.lod.max_level == 0));
+    if (!point_sampled) {
+        return Expansion::None;
+    }
+    switch (texture->pixelFormat()) {
+    case MTL::PixelFormatB5G6R5Unorm:
+        return Expansion::RGB565;
+    case MTL::PixelFormatA1BGR5Unorm:
+        return Expansion::RGB5A1;
+    default:
+        return Expansion::None;
+    }
 }
 
 /// Creates a texture buffer view over a whole stream buffer (like Vulkan's buffer views).
@@ -773,25 +803,151 @@ void RasterizerMetal::MakeSoftwareVertexLayout() {
 // ---------------------------------------------------------------------------------------------
 
 void RasterizerMetal::SyncTextureUnits(const Framebuffer& framebuffer) {
-    // TODO(Agent E): bind the textures of the enabled units (res_cache.GetTextureSurface,
-    // res_cache.GetSampler), cube maps, the tex_color copy for feedback loops, tex_normal.
-    // For now: dummies whose types match what the fragment shader declares for tex0.
     using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
-    switch (regs.texturing.texture0.type.Value()) {
-    case TextureType::TextureCube:
+    // Rebuilt by the binding helpers (texel expansion, custom normal map).
+    user_config = {};
+
+    // Null when there is no color attachment (or it is the shadow buffer).
+    const MTL::Texture* color_attachment = regs.framebuffer.IsShadowRendering()
+                                               ? nullptr
+                                               : framebuffer.Attachment(SurfaceType::Color);
+
+    const auto pica_textures = regs.texturing.GetTextures();
+    for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
+        const auto& texture = pica_textures[texture_index];
+        // Only unit 0 has a type: it decides which texture type the shader declares, even when
+        // the unit is disabled.
+        const TextureType type =
+            texture_index == 0 ? texture.config.type.Value() : TextureType::Texture2D;
+
+        switch (type) {
+        case TextureType::Shadow2D:
+            BindShadow2D(texture);
+            break;
+        case TextureType::ShadowCube:
+            BindShadowCube(texture);
+            break;
+        case TextureType::TextureCube:
+            BindTextureCube(texture);
+            break;
+        default:
+            // Disabled units keep the null texture.
+            if (texture.enabled && type != TextureType::Disabled) {
+                BindTextureUnit(texture, texture_index, color_attachment);
+            }
+            break;
+        }
+    }
+
+    // tex_color is only declared by the blend fallback of hosts without framebuffer fetch; the
+    // Metal shaders read the color attachment directly, so no copy of it is ever needed.
+}
+
+void RasterizerMetal::BindTextureUnit(const Pica::TexturingRegs::FullTextureConfig& texture,
+                                      u32 unit, const MTL::Texture* color_attachment) {
+    static constexpr std::array<u32, 3> slots{ShaderBinding::Tex0, ShaderBinding::Tex1,
+                                              ShaderBinding::Tex2};
+    const u32 slot = slots[unit];
+
+    // The surface reference is only valid until the next rasterizer cache surface lookup.
+    Surface& surface = res_cache.GetTextureSurface(texture);
+    MTL::SamplerState* sampler = res_cache.GetSampler(texture.config).Handle();
+    if (!surface.Texture()) {
+        return;
+    }
+
+    // Feedback loop: Metal cannot sample a render target of the current pass, sample a copy.
+    fragment_resources.textures[slot] =
+        surface.Texture() == color_attachment ? surface.CopyTexture() : surface.Texture();
+    fragment_resources.samplers[slot] = sampler;
+    user_config.SetTexelExpansion(unit, GetTexelExpansion(surface.Texture(), texture.config));
+
+    if (surface.IsCustom() && surface.HasNormalMap()) {
+        if (regs.lighting.disable) {
+            LOG_WARNING(Render, "Custom normal map used but scene has no light enabled");
+        }
+        fragment_resources.textures[ShaderBinding::TexNormal] = surface.Texture(Type::Custom);
+        fragment_resources.samplers[ShaderBinding::TexNormal] = sampler;
+        user_config.use_custom_normal.Assign(1);
+    }
+}
+
+void RasterizerMetal::BindTextureCube(const Pica::TexturingRegs::FullTextureConfig& texture) {
+    using CubeFace = Pica::TexturingRegs::CubeFace;
+    if (!texture.enabled) {
         fragment_resources.textures[ShaderBinding::Tex0] =
             res_cache.GetSurface(VideoCore::NULL_SURFACE_CUBE_ID).Texture();
-        break;
-    case TextureType::Shadow2D:
-        fragment_resources.textures[ShaderBinding::Tex0] = dummy_uint_texture.get();
-        break;
-    case TextureType::ShadowCube:
-        for (u32 face = 0; face < 6; ++face) {
-            fragment_resources.textures[ShaderBinding::Tex0 + face] = dummy_uint_texture.get();
+        return;
+    }
+
+    const VideoCore::TextureCubeConfig config = {
+        .px = regs.texturing.GetCubePhysicalAddress(CubeFace::PositiveX),
+        .nx = regs.texturing.GetCubePhysicalAddress(CubeFace::NegativeX),
+        .py = regs.texturing.GetCubePhysicalAddress(CubeFace::PositiveY),
+        .ny = regs.texturing.GetCubePhysicalAddress(CubeFace::NegativeY),
+        .pz = regs.texturing.GetCubePhysicalAddress(CubeFace::PositiveZ),
+        .nz = regs.texturing.GetCubePhysicalAddress(CubeFace::NegativeZ),
+        .width = texture.config.width,
+        .levels = texture.config.lod.max_level + 1,
+        .format = texture.format,
+    };
+
+    // The cube is a surface of its own (the faces are copied into it), so it cannot form a
+    // feedback loop with the framebuffer.
+    Surface& surface = res_cache.GetTextureCube(config);
+    if (!surface.Texture()) {
+        return;
+    }
+    fragment_resources.textures[ShaderBinding::Tex0] = surface.Texture();
+    fragment_resources.samplers[ShaderBinding::Tex0] =
+        res_cache.GetSampler(texture.config).Handle();
+    user_config.SetTexelExpansion(0, GetTexelExpansion(surface.Texture(), texture.config));
+}
+
+void RasterizerMetal::BindShadow2D(const Pica::TexturingRegs::FullTextureConfig& texture) {
+    // The shader declares an unsigned texture and reads raw texels.
+    fragment_resources.textures[ShaderBinding::Tex0] = dummy_uint_texture.get();
+    if (!texture.enabled) {
+        return;
+    }
+
+    Surface& surface = res_cache.GetTextureSurface(texture);
+    surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+    if (MTL::Texture* view = surface.StorageView()) {
+        fragment_resources.textures[ShaderBinding::Tex0] = view;
+        fragment_resources.samplers[ShaderBinding::Tex0] =
+            res_cache.GetSampler(texture.config).Handle();
+    }
+}
+
+void RasterizerMetal::BindShadowCube(const Pica::TexturingRegs::FullTextureConfig& texture) {
+    using CubeFace = Pica::TexturingRegs::CubeFace;
+    constexpr std::array faces = {
+        CubeFace::PositiveX, CubeFace::NegativeX, CubeFace::PositiveY,
+        CubeFace::NegativeY, CubeFace::PositiveZ, CubeFace::NegativeZ,
+    };
+
+    // array<texture2d<uint>, 6> at Tex0 + 0..5.
+    for (u32 i = 0; i < faces.size(); ++i) {
+        fragment_resources.textures[ShaderBinding::Tex0 + i] = dummy_uint_texture.get();
+    }
+    if (!texture.enabled) {
+        return;
+    }
+
+    auto info = Pica::Texture::TextureInfo::FromPicaRegister(texture.config, texture.format);
+    MTL::SamplerState* sampler = res_cache.GetSampler(texture.config).Handle();
+    for (const CubeFace face : faces) {
+        const u32 index = static_cast<u32>(face);
+        info.physical_address = regs.texturing.GetCubePhysicalAddress(face);
+
+        const VideoCore::SurfaceId surface_id = res_cache.GetTextureSurface(info);
+        Surface& surface = res_cache.GetSurface(surface_id);
+        surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+        if (MTL::Texture* view = surface.StorageView()) {
+            fragment_resources.textures[ShaderBinding::Tex0 + index] = view;
+            fragment_resources.samplers[ShaderBinding::Tex0 + index] = sampler;
         }
-        break;
-    default:
-        break;
     }
 }
 

@@ -388,8 +388,25 @@ struct ProcTexConfig {
 static_assert(std::has_unique_object_representations_v<ProcTexConfig>);
 
 union UserConfig {
+    /// Host formats whose sampled texels the shader has to expand like the PICA does.
+    enum class TexelExpansion : u32 {
+        None = 0,
+        RGB565 = 1,
+        RGB5A1 = 2,
+    };
+
     u32 raw{};
     BitField<0, 1, u32> use_custom_normal;
+    /// Metal only: 2 bits per texture unit (TexelExpansion), see GetTexelExpansion.
+    BitField<1, 6, u32> texel_expansion;
+
+    TexelExpansion GetTexelExpansion(u32 unit) const {
+        return static_cast<TexelExpansion>((texel_expansion >> (unit * 2)) & 3);
+    }
+
+    void SetTexelExpansion(u32 unit, TexelExpansion expansion) {
+        texel_expansion.Assign(texel_expansion | (static_cast<u32>(expansion) << (unit * 2)));
+    }
 
     // Whether a FSConfig + UserConfig combination can be
     // cached to disk. Right now, this is true if the
