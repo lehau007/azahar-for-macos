@@ -215,6 +215,8 @@ if (ENABLE_METAL)
         renderer_metal/mtl_instance.h
         renderer_metal/mtl_pipeline_cache.cpp
         renderer_metal/mtl_pipeline_cache.h
+        renderer_metal/mtl_present.cpp
+        renderer_metal/mtl_present.h
         renderer_metal/mtl_rasterizer.cpp
         renderer_metal/mtl_rasterizer.h
         renderer_metal/mtl_rasterizer_cache.cpp
