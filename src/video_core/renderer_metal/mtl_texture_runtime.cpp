@@ -482,7 +482,9 @@ MTL::Texture* Surface::CopyTexture() {
     }
     AutoreleasePool pool;
     Ref<MTL::Texture>& copy = textures[Type::Copy];
-    if (!copy) {
+    // The current texture changes when the surface is scaled up after the copy was made.
+    if (!copy || copy->width() != source->width() || copy->height() != source->height() ||
+        copy->pixelFormat() != source->pixelFormat()) {
         copy = runtime->CreateTexture(static_cast<u32>(source->width()),
                                       static_cast<u32>(source->height()), levels, texture_type,
                                       source->pixelFormat(), 1, DebugName(res_scale != 1));
