@@ -138,15 +138,21 @@ private:
     /// the texture types the fragment shader declares.
     void SyncTextureUnits(const Framebuffer& framebuffer);
 
-    /// Agent F: shadow_buffer (shadow rendering / shadow reading). Currently binds a dummy (or
-    /// the storage view of the color buffer when shadow rendering).
+    /// Agent F: Shadow2D / ShadowCube textures on unit 0 (r32uint views of the surfaces).
+    /// Called by SyncTextureUnits.
+    void SyncShadowTextureUnit0();
+
+    /// Agent F: shadow_buffer, the r32uint view of the color buffer when shadow rendering.
     void SyncUtilityTextures(const Framebuffer& framebuffer);
 
     /// Agent F: lighting + fog LUTs (texture_buffer_lut_lf) and proctex LUTs
-    /// (texture_buffer_lut_rg / _rgba). Must update the fs_data offsets. Currently a no-op: the
-    /// LUT texture buffers are bound but not filled.
+    /// (texture_buffer_lut_rg / _rgba). Update the fs_data offsets.
     void SyncLightingLuts();
     void SyncProcTexLuts();
+
+    /// Agent F: scheduler tick of the last LUT upload into texture_lf_buffer / texture_buffer.
+    u64 lf_lut_tick{~u64{0}};
+    u64 proctex_lut_tick{~u64{0}};
 
 private:
     const Instance& instance;
