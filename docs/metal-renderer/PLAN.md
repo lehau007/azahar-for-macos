@@ -198,5 +198,11 @@ Phase 4 (in progress):
   only the clear color. When something is intermittent, run with `MallocScribble=1`.
 - Observed: shader compilation causes stalls of up to ~1.4 s the first time (up to ~125 ms with
   a warm macOS shader cache). Not addressed yet.
-- Open: the software renderer stopped making progress at about frame 2700 in one deterministic
-  run (not investigated; see the next runs). CiTrace replay (T8) not started.
+- The same bug had stalled the software renderer at about frame 2700 of a run; fixed.
+- Pokemon Ultra Sun, first 5400 frames (title to name entry), Metal vs software, 18 frames in
+  lockstep: same scenes and text. Most differences are texture filtering (with
+  `METAL_GAME_NEAREST=1`, pixels differing by more than 16/255 are under 0.4% on 16 of 18 frames).
+- OPEN: frame 2400, the Poke Ball held by the professor is red on Metal and pale pink on software
+  (G/B about 80 higher; filtering does not change it). Not yet traced to a draw call; which one
+  is right is unverified. Frame 300 (title screen) also keeps 1.1% differing pixels.
+- Open: CiTrace replay (T8) not started.
