@@ -5,6 +5,7 @@
 // Owner: Agent D (core draw path), Agents E/F (feature sections, see the hooks at the end).
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include "common/alignment.h"
 #include "common/literals.h"
@@ -156,7 +157,7 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
     const auto draw_rect = fb_helper.DrawRect();
     if ((!color_texture && !depth_texture && !shadow_rendering) || draw_rect.GetArea() == 0 ||
         (shadow_rendering && !framebuffer.Attachment(SurfaceType::Color))) {
-        fprintf(stderr, "DBG skip fb %p %p area %u\n", (void*)color_texture, (void*)depth_texture, draw_rect.GetArea()); vertex_batch.clear();
+        vertex_batch.clear();
         return;
     }
 
@@ -208,13 +209,18 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
     SyncUtilityTextures(framebuffer);
 
     // 3. Shaders and pipeline state objects (CPU only).
+    // The fragment shader emulates the output merger exactly (blending and logic ops with
+    // framebuffer fetch, truncation to the color and depth formats), see
+    // FragmentModule::WriteMetalOutputMerger / WriteMetalDepthOutput.
     Pica::Shader::FSConfig fs_config{regs};
+    if (!dummy_depth) {
+        fs_config.framebuffer.depth_format.Assign(regs.framebuffer.framebuffer.depth_format);
+    }
     if (color_texture) {
-        // Lets the fragment shader emulate the output merger exactly (logic ops with
-        // framebuffer fetch, truncation to packed formats), see WriteMetalOutputMerger.
         fs_config.framebuffer.color_format.Assign(regs.framebuffer.framebuffer.color_format);
     } else {
-        // No color attachment to read: nothing to emulate (avoids framebuffer fetch).
+        // No color attachment to read or write: nothing to emulate (avoids framebuffer fetch).
+        fs_config.framebuffer.alphablend_enable.Assign(0);
         fs_config.framebuffer.requested_logic_op = Pica::FramebufferRegs::LogicOp::Copy;
         fs_config.framebuffer.requested_rgb_blend.SetMinMaxEmulationDisabled();
         fs_config.framebuffer.requested_alpha_blend.SetMinMaxEmulationDisabled();
@@ -222,7 +228,7 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
     const Shader* fragment_shader = pipeline_cache.GetFragmentShader(fs_config, user_config);
     const Shader* vs = accelerate ? vertex_shader : pipeline_cache.GetTrivialVertexShader();
     if (!fragment_shader || !vs) {
-        fprintf(stderr, "DBG skip shader fs=%p vs=%p\n", (const void*)fragment_shader, (const void*)vs); vertex_batch.clear();
+        vertex_batch.clear();
         return;
     }
 
@@ -239,7 +245,7 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
     MTL::RenderPipelineState* pipeline =
         pipeline_cache.GetRenderPipeline(*vs, *fragment_shader, pipeline_info);
     if (!pipeline) {
-        fprintf(stderr, "DBG skip pipeline\n"); vertex_batch.clear();
+        vertex_batch.clear();
         return;
     }
 
@@ -359,24 +365,24 @@ void RasterizerMetal::SyncDrawState() {
     cull_mode = MakeCullMode(regs.rasterizer.cull_mode, is_flipped);
     front_face = MakeWinding(regs.rasterizer.cull_mode);
 
-    // Blending and logic op.
+    // Blending and logic ops are done by the fragment shader (programmable blending, see
+    // Draw()), so fixed-function blending stays disabled. The fields are still filled for the
+    // pipeline key; NoOp only matters without blending (it selects a zero write mask).
     BlendingState& blending = pipeline_info.state.blending;
-    blending.blend_enable = output_merger.alphablend_enable;
+    blending.blend_enable = false;
     blending.color_blend_eq.Assign(output_merger.alpha_blending.blend_equation_rgb);
     blending.alpha_blend_eq.Assign(output_merger.alpha_blending.blend_equation_a);
     blending.src_color_blend_factor.Assign(output_merger.alpha_blending.factor_source_rgb);
     blending.dst_color_blend_factor.Assign(output_merger.alpha_blending.factor_dest_rgb);
     blending.src_alpha_blend_factor.Assign(output_merger.alpha_blending.factor_source_a);
     blending.dst_alpha_blend_factor.Assign(output_merger.alpha_blending.factor_dest_a);
-    blending.logic_op = output_merger.logic_op;
+    blending.logic_op = output_merger.alphablend_enable ? Pica::FramebufferRegs::LogicOp::Copy
+                                                        : output_merger.logic_op.Value();
     blending.color_write_mask = framebuffer_regs.allow_color_write != 0
                                     ? (output_merger.depth_color_mask >> 8) & 0xF
                                     : 0;
-    bool rgb_blend_emulation = false;
-    bool alpha_blend_emulation = false;
-    pipeline_cache.QueryBlendEmulation(regs, rgb_blend_emulation, alpha_blend_emulation);
-    blending.rgb_blend_emulation.Assign(rgb_blend_emulation);
-    blending.alpha_blend_emulation.Assign(alpha_blend_emulation);
+    blending.rgb_blend_emulation.Assign(0);
+    blending.alpha_blend_emulation.Assign(0);
 
     const auto& blend_const = output_merger.blend_const;
     blend_color = {blend_const.r / 255.f, blend_const.g / 255.f, blend_const.b / 255.f,
@@ -427,7 +433,18 @@ void RasterizerMetal::BindDrawState(MTL::RenderCommandEncoder* encoder, bool acc
 
     // Uniform blocks (all well below the 4 KiB setBytes limit).
     encoder->setVertexBytes(&vs_pica_data, sizeof(vs_pica_data), ShaderBinding::VSPicaUniforms);
-    encoder->setVertexBytes(&vs_data, sizeof(vs_data), ShaderBinding::VSUniforms);
+    // vs_data with the PICA viewport half size in the std140 padding after flip_viewport, read
+    // by the Metal vertex shaders to snap positions to the 1/16 pixel grid (GetVSUniformBlock).
+    using VSUniformData = Pica::Shader::Generator::VSUniformData;
+    static_assert(offsetof(VSUniformData, clip_coef) == 16);
+    constexpr std::size_t ViewportHalfOffset = 8;
+    std::array<u8, sizeof(VSUniformData)> vs_bytes;
+    std::memcpy(vs_bytes.data(), &vs_data, sizeof(vs_data));
+    const std::array<float, 2> viewport_half{
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_x).ToFloat32(),
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32()};
+    std::memcpy(vs_bytes.data() + ViewportHalfOffset, viewport_half.data(), sizeof(viewport_half));
+    encoder->setVertexBytes(vs_bytes.data(), vs_bytes.size(), ShaderBinding::VSUniforms);
     encoder->setFragmentBytes(&fs_data, sizeof(fs_data), ShaderBinding::FSUniforms);
 
     // Vertex buffers.

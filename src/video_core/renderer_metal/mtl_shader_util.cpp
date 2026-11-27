@@ -415,8 +415,8 @@ ShaderCompileResult CompileVertexShader(const Instance& instance, const Pica::Sh
 
 ShaderCompileResult CompileTrivialVertexShader(const Instance& instance, bool use_clip_planes) {
     return CompileGlsl(instance,
-                       Pica::Shader::Generator::GLSL::GenerateTrivialVertexShader(use_clip_planes,
-                                                                                  true),
+                       Pica::Shader::Generator::GLSL::GenerateTrivialVertexShader(
+                           use_clip_planes, true, /*snap_vertices=*/true),
                        ShaderStage::Vertex);
 }
 

@@ -177,23 +177,11 @@ ShaderCompileResult CompileFragmentShader(const Instance& instance,
     const bool proctex_mip_linear =
         config.proctex.enable && (config.proctex.lut_filter == ProcTexFilter::LinearMipmapLinear ||
                                   config.proctex.lut_filter == ProcTexFilter::NearestMipmapLinear);
-    //  - the Metal output merger emulation (logic ops reading the destination through framebuffer
-    //    fetch, exact quantization to packed 16-bit color formats) exists only in the GLSL
-    //    generator (FragmentModule::WriteMetalOutputMerger).
-    using LogicOp = Pica::FramebufferRegs::LogicOp;
-    using ColorFormat = Pica::FramebufferRegs::ColorFormat;
-    const LogicOp logic_op = config.framebuffer.requested_logic_op;
-    const ColorFormat color_format = config.framebuffer.color_format.Value();
-    const bool logic_op_reads_dest = logic_op != LogicOp::Clear && logic_op != LogicOp::Copy &&
-                                     logic_op != LogicOp::Set && logic_op != LogicOp::CopyInverted &&
-                                     logic_op != LogicOp::NoOp;
-    const bool packed_color = color_format == ColorFormat::RGB5A1 ||
-                              color_format == ColorFormat::RGB565 ||
-                              color_format == ColorFormat::RGBA4;
-    const bool metal_output_merger = !config.framebuffer.alphablend_enable &&
-                                     !config.framebuffer.shadow_rendering &&
-                                     logic_op != LogicOp::NoOp &&
-                                     (logic_op_reads_dest || packed_color);
+    //  - every shader that writes a color/depth attachment: the Metal output merger emulation
+    //    (blending and logic ops through framebuffer fetch, exact truncation to the color and
+    //    depth formats) exists only in the GLSL generator (FragmentModule::WriteMetalOutputMerger,
+    //    WriteMetalDepthOutput). Only shadow rendering shaders can take the sirit path.
+    const bool metal_output_merger = !config.framebuffer.shadow_rendering;
     const bool use_spirv = profile.vk_use_spirv_generator &&
                            !config.UsesSpirvIncompatibleConfig() && !user.use_custom_normal &&
                            !proctex_mip_linear && !metal_output_merger;
@@ -252,6 +240,7 @@ ExtraVSConfig PipelineCache::CalcExtraConfig(const PicaVSConfig& config) const {
     extra.use_geometry_shader = false;
     extra.sanitize_mul = profile.enable_accurate_mul;
     extra.separable_shader = true;
+    extra.snap_vertices = true;
     extra.load_flags.fill(AttribLoadFlags::Float);
 
     // Metal has no "scaled" vertex formats: integer attributes are read as int/uint vectors and
@@ -502,7 +491,6 @@ Ref<MTL::RenderPipelineState> PipelineCache::BuildRenderPipeline(const Shader& v
     Ref<MTL::RenderPipelineState> pipeline =
         Adopt(instance.GetDevice()->newRenderPipelineState(desc.get(), &error));
     if (!pipeline) {
-        fprintf(stderr, "DBG pipeline error: %s\n", NSErrorText(error).c_str());
         LOG_ERROR(Render, "Failed to create render pipeline (VS {:016X}, FS {:016X}): {}", vs.id,
                   fs.id, NSErrorText(error));
     }
