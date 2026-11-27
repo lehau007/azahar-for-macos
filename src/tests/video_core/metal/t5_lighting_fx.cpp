@@ -574,10 +574,42 @@ TEST_CASE("Shadow map rendering", "[metal][t5][t5shadow]") {
             });
         }
     };
-    // Depth is stored in the color bytes; host depth interpolation may differ by a few LSBs and
-    // edge coverage may differ on a few pixels.
-    CheckFramebufferScenario(fmt::format("{}_{}", CurrentTestName(), variant), fb, scenario,
-                             {4, 0.02}, nullptr, 76);
+    // Compared as (24-bit depth, intensity) per pixel, not per byte: a few LSB of depth carry
+    // between the bytes. The depth tolerance covers the software rasterizer's fill-rule bias (see
+    // DepthTolerance in t5_raster_core.cpp); edge coverage may differ on a few pixels.
+    const std::array<Region, 1> regions{{{fb.color_addr, fb.ColorSize()}}};
+    const auto result = RunBoth(scenario, regions, 76);
+    const auto& expected = result.software[0];
+    const auto& actual = result.metal[0];
+    REQUIRE(expected.size() == actual.size());
+    const auto depth_of = [](const std::vector<u8>& bytes, std::size_t i) {
+        return static_cast<s32>((bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2]);
+    };
+    u32 mismatched = 0;
+    u32 written = 0;
+    s32 worst_depth = 0;
+    for (std::size_t i = 0; i + 3 < expected.size(); i += 4) {
+        const s32 depth_delta = std::abs(depth_of(expected, i) - depth_of(actual, i));
+        const s32 intensity_delta = std::abs(expected[i + 3] - actual[i + 3]);
+        written += depth_of(expected, i) != 0xFFFFFF || expected[i + 3] != 0xFF;
+        if (depth_delta > 48 || intensity_delta > 4) {
+            ++mismatched;
+        } else {
+            worst_depth = std::max(worst_depth, depth_delta);
+        }
+    }
+    const u32 pixels = fb.width * fb.height;
+    INFO(mismatched << " of " << pixels << " pixels differ, worst depth delta of the others "
+                    << worst_depth);
+    CHECK(written > pixels / 20); // the casters must actually have been drawn
+    const bool matches = mismatched <= pixels / 50;
+    CHECK(matches);
+    if (!matches || OracleOnly()) {
+        const auto format = ToPixelFormat(fb.color_format);
+        DumpImages(fmt::format("{}_{}", CurrentTestName(), variant),
+                   DecodeColorBuffer(expected, fb.width, fb.height, format),
+                   DecodeColorBuffer(actual, fb.width, fb.height, format));
+    }
 }
 
 TEST_CASE("Shadow texture sampling", "[metal][t5][t5shadow]") {
@@ -603,8 +635,14 @@ TEST_CASE("Shadow texture sampling", "[metal][t5][t5shadow]") {
             const float w = 0.3f + 0.5f * v.tc0.x.ToFloat32();
             v.tc0_w = Pica::f24::FromFloat32(w);
             if (!orthographic) {
+                // The vertex position carries w as well, so that tc0 / tc0_w is linear in screen
+                // space and samples texel centres: between them the shader's 2x2 PCF (which the
+                // software rasterizer does not do) would differ from a nearest lookup.
                 v.tc0.x = Pica::f24::FromFloat32(v.tc0.x.ToFloat32() * w);
                 v.tc0.y = Pica::f24::FromFloat32(v.tc0.y.ToFloat32() * w);
+                for (u32 c = 0; c < 4; ++c) {
+                    v.pos[c] = Pica::f24::FromFloat32(v.pos[c].ToFloat32() * w);
+                }
             }
         }
         DrawWithDefaultState(env, backend, fb, quad, [&](Pica::RegsInternal& regs) {
