@@ -162,5 +162,15 @@ layer):
 - Test fixes found by the agents: `CHECK_BYTES_EQUAL` (Catch2 crashed stringifying large
   buffers), T3 5-bit tolerance 9, T1 encoder identity test retains the first encoder.
 
-Phase 3 (in progress): D (draw path: T5 core/pipe, T6 non-texture) and G (presenter: T7,
-`AccelerateDisplay` in `mtl_rasterizer_display.cpp`) in parallel; then E and F.
+Phase 3, D and G (done, merged, re-verified including under the Metal validation layer):
+- D: hardware draw path. The output merger runs in the fragment shader (framebuffer fetch,
+  integer blending and logic ops, truncation to the color/depth format) and vertices are snapped
+  to the PICA 1/16 pixel grid, both Metal-only. All fragment shaders except shadow rendering take
+  the GLSL generator path.
+- G: presenter and `AccelerateDisplay`. The CAMetalLayer path and the stereo modes are untested.
+- Oracle limits found (see test comments): the software rasterizer ignores the framebuffer flip
+  bit, its fill-rule bias moves D24 depth by up to ~31 LSB, and values at exactly x.5 round
+  either way.
+
+Next: E (texturing/TEV: `[t5tex]`, `[t6][tex]`) and F (`[t5light]`, `[t5fog]`, `[t5proctex]`,
+`[t5shadow]`); their hooks are at the end of `mtl_rasterizer.cpp`.
