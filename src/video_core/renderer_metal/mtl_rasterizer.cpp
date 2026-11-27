@@ -2,16 +2,56 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
-// Owner: Agent D (core), Agents E/F (feature sections).
-// Phase 0 implemented only the RasterizerCache forwarding (identical to the Vulkan backend);
-// drawing is still a stub.
+// Owner: Agent D (core draw path), Agents E/F (feature sections, see the hooks at the end).
 
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include "common/alignment.h"
+#include "common/literals.h"
+#include "common/logging/log.h"
+#include "common/microprofile.h"
+#include "core/memory.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_metal/mtl_instance.h"
 #include "video_core/renderer_metal/mtl_rasterizer.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
+#include "video_core/shader/generator/pica_fs_config.h"
 
 namespace Metal {
+
+namespace {
+
+MICROPROFILE_DEFINE(Metal_VS, "Metal", "Vertex Shader Setup", MP_RGB(192, 128, 128));
+MICROPROFILE_DEFINE(Metal_Drawing, "Metal", "Drawing", MP_RGB(128, 128, 192));
+
+using namespace Common::Literals;
+using TriangleTopology = Pica::PipelineRegs::TriangleTopology;
+using VideoCore::SurfaceType;
+
+constexpr u64 STREAM_BUFFER_SIZE = 64_MiB;
+constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
+
+/// Alignment of every vertex/index range written into the stream buffer.
+constexpr u64 VERTEX_DATA_ALIGNMENT = 16;
+
+bool HasStencil(MTL::PixelFormat format) {
+    return format == MTL::PixelFormatDepth32Float_Stencil8 ||
+           format == MTL::PixelFormatDepth24Unorm_Stencil8 ||
+           format == MTL::PixelFormatX32_Stencil8 || format == MTL::PixelFormatStencil8;
+}
+
+/// Creates a texture buffer view over a whole stream buffer (like Vulkan's buffer views).
+Ref<MTL::Texture> MakeTextureBufferView(StreamBuffer& buffer, MTL::PixelFormat format, u32 bpp) {
+    const NS::UInteger width = buffer.Size() / bpp;
+    MTL::TextureDescriptor* desc = MTL::TextureDescriptor::textureBufferDescriptor(
+        format, width, MTL::ResourceStorageModeShared, MTL::TextureUsageShaderRead);
+    Ref<MTL::Texture> view = Adopt(buffer.Handle()->newTexture(desc, 0, width * bpp));
+    ASSERT_MSG(view, "Unable to create a texture buffer view");
+    return view;
+}
+
+} // Anonymous namespace
 
 RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory, Pica::PicaCore& pica,
                                  VideoCore::CustomTexManager& custom_tex_manager,
@@ -19,15 +59,765 @@ RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory, Pica::PicaCore& p
                                  Scheduler& scheduler_)
     : RasterizerAccelerated{memory, pica}, instance{instance_}, scheduler{scheduler_},
       pipeline_cache{instance, scheduler}, runtime{instance, scheduler},
-      res_cache{memory, custom_tex_manager, runtime, regs, renderer} {}
+      res_cache{memory, custom_tex_manager, runtime, regs, renderer},
+      stream_buffer{instance, scheduler, STREAM_BUFFER_SIZE},
+      texture_lf_buffer{instance, scheduler, TEXTURE_BUFFER_SIZE},
+      texture_buffer{instance, scheduler, TEXTURE_BUFFER_SIZE} {
+    AutoreleasePool pool;
+    MakeSoftwareVertexLayout();
+
+    texture_lf_view = MakeTextureBufferView(texture_lf_buffer, MTL::PixelFormatRG32Float, 8);
+    texture_rg_view = MakeTextureBufferView(texture_buffer, MTL::PixelFormatRG32Float, 8);
+    texture_rgba_view = MakeTextureBufferView(texture_buffer, MTL::PixelFormatRGBA32Float, 16);
+
+    // 1x1 r32uint texture for the usampler2D (shadow) and shadow image slots when unused.
+    MTL::TextureDescriptor* desc = MTL::TextureDescriptor::texture2DDescriptor(
+        MTL::PixelFormatR32Uint, 1, 1, false);
+    desc->setStorageMode(MTL::StorageModeShared);
+    desc->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
+    dummy_uint_texture = Adopt(instance.GetDevice()->newTexture(desc));
+    ASSERT_MSG(dummy_uint_texture, "Unable to create the dummy r32uint texture");
+    const u32 zero = 0;
+    dummy_uint_texture->replaceRegion(MTL::Region::Make2D(0, 0, 1, 1), 0, &zero, sizeof(zero));
+    dummy_uint_texture->setLabel(MakeNSString("Dummy r32uint"));
+}
 
 RasterizerMetal::~RasterizerMetal() = default;
 
-void RasterizerMetal::TickFrame() {}
+void RasterizerMetal::TickFrame() {
+    res_cache.TickFrame();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Draw entry points
+// ---------------------------------------------------------------------------------------------
 
 void RasterizerMetal::DrawTriangles() {
-    vertex_batch.clear();
+    if (vertex_batch.empty()) {
+        return;
+    }
+    pipeline_info.state.vertex_layout = software_layout;
+    Draw(false, false);
 }
+
+bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
+    // Metal has no geometry shaders: GS draws use the software vertex/geometry path.
+    if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::No) {
+        return false;
+    }
+
+    MICROPROFILE_SCOPE(Metal_VS);
+    vertex_info = AnalyzeVertexArray(is_indexed, 4);
+    if (vertex_info.Invalid()) {
+        // Nothing can be drawn from an invalid vertex array (same as the Vulkan backend).
+        ++accelerated_draw_count;
+        return true;
+    }
+
+    // Only the layout is built here: the vertex data is written right before the draw is
+    // recorded (see Draw), so that no stream buffer range is committed to an older tick.
+    SetupVertexLayout();
+    pipeline_cache.SetAccurateMul(accurate_mul);
+    vertex_shader = pipeline_cache.GetProgrammableVertexShader(regs, pica.vs_setup,
+                                                               pipeline_info.state.vertex_layout);
+    if (!vertex_shader) {
+        return false;
+    }
+
+    Draw(true, is_indexed);
+    ++accelerated_draw_count;
+    return true;
+}
+
+void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
+    MICROPROFILE_SCOPE(Metal_Drawing);
+    AutoreleasePool pool;
+    SyncDrawState();
+
+    // 1. Framebuffer (rasterizer cache: may upload, blit or end the current encoder).
+    const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
+    const bool has_stencil = regs.framebuffer.HasStencil();
+    const bool write_color_fb =
+        shadow_rendering || PipelineCache::GetFinalColorWriteMask(pipeline_info.state.blending);
+    const bool write_depth_fb =
+        (depth_stencil.depth_test_enable && depth_stencil.depth_write_enable) ||
+        (has_stencil && depth_stencil.stencil_test_enable && depth_stencil.stencil_write_mask);
+    const bool using_color_fb =
+        regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress() != 0 && write_color_fb;
+    const bool using_depth_fb =
+        !shadow_rendering && regs.framebuffer.framebuffer.GetDepthBufferPhysicalAddress() != 0 &&
+        (write_depth_fb || regs.framebuffer.output_merger.depth_test_enable != 0 ||
+         (has_stencil && depth_stencil.stencil_test_enable));
+
+    const auto fb_helper = res_cache.GetFramebufferSurfaces(using_color_fb, using_depth_fb);
+    const Framebuffer& framebuffer = *fb_helper.Framebuffer();
+    MTL::Texture* color_texture =
+        shadow_rendering ? nullptr : framebuffer.Attachment(SurfaceType::Color);
+    MTL::Texture* depth_texture = framebuffer.Attachment(SurfaceType::DepthStencil);
+    const auto draw_rect = fb_helper.DrawRect();
+    if ((!color_texture && !depth_texture && !shadow_rendering) || draw_rect.GetArea() == 0 ||
+        (shadow_rendering && !framebuffer.Attachment(SurfaceType::Color))) {
+        vertex_batch.clear();
+        return;
+    }
+
+    // Render target size (attachments are bound at the framebuffer's mip level).
+    u32 target_width = std::numeric_limits<u32>::max();
+    u32 target_height = std::numeric_limits<u32>::max();
+    const auto level_extent = [&](MTL::Texture* texture, u32 level) {
+        target_width = std::min<u32>(target_width, std::max<u32>(texture->width() >> level, 1));
+        target_height = std::min<u32>(target_height, std::max<u32>(texture->height() >> level, 1));
+    };
+    if (shadow_rendering) {
+        level_extent(framebuffer.Attachment(SurfaceType::Color), 0);
+    }
+    if (color_texture) {
+        level_extent(color_texture, framebuffer.color_level);
+    }
+    if (depth_texture) {
+        level_extent(depth_texture, framebuffer.depth_level);
+    }
+    // The generated fragment shaders always write depth, which Metal only accepts with a depth
+    // attachment: draws without a depth buffer get a scratch one (never stored).
+    const bool dummy_depth = !depth_texture;
+    if (dummy_depth) {
+        depth_texture = GetScratchDepthTexture(target_width, target_height);
+    }
+    const u32 depth_level = dummy_depth ? 0 : framebuffer.depth_level;
+    if (framebuffer.Samples() > 1) {
+        LOG_WARNING(Render, "Multisampled rendering is not implemented, drawing single sampled");
+    }
+
+    // PICA scissor test (done in the fragment shader).
+    const auto [scissor_x1, scissor_y2, scissor_x2, scissor_y1] = fb_helper.Scissor();
+    fs_data.scissor_x1 = scissor_x1;
+    fs_data.scissor_x2 = scissor_x2;
+    fs_data.scissor_y1 = scissor_y1;
+    fs_data.scissor_y2 = scissor_y2;
+
+    // 2. Fragment resources (rasterizer cache as well).
+    fragment_resources = {};
+    const MTL::Texture* null_texture = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID).Texture();
+    MTL::SamplerState* null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID).Handle();
+    fragment_resources.textures.fill(const_cast<MTL::Texture*>(null_texture));
+    fragment_resources.samplers.fill(null_sampler);
+    fragment_resources.textures[ShaderBinding::ShadowBuffer] = dummy_uint_texture.get();
+    fragment_resources.textures[ShaderBinding::LutLF] = texture_lf_view.get();
+    fragment_resources.textures[ShaderBinding::LutRG] = texture_rg_view.get();
+    fragment_resources.textures[ShaderBinding::LutRGBA] = texture_rgba_view.get();
+    SyncTextureUnits(framebuffer);
+    SyncUtilityTextures(framebuffer);
+
+    // 3. Shaders and pipeline state objects (CPU only).
+    // The fragment shader emulates the output merger exactly (blending and logic ops with
+    // framebuffer fetch, truncation to the color and depth formats), see
+    // FragmentModule::WriteMetalOutputMerger / WriteMetalDepthOutput.
+    Pica::Shader::FSConfig fs_config{regs};
+    if (!dummy_depth) {
+        fs_config.framebuffer.depth_format.Assign(regs.framebuffer.framebuffer.depth_format);
+    }
+    if (color_texture) {
+        fs_config.framebuffer.color_format.Assign(regs.framebuffer.framebuffer.color_format);
+    } else {
+        // No color attachment to read or write: nothing to emulate (avoids framebuffer fetch).
+        fs_config.framebuffer.alphablend_enable.Assign(0);
+        fs_config.framebuffer.requested_logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+        fs_config.framebuffer.requested_rgb_blend.SetMinMaxEmulationDisabled();
+        fs_config.framebuffer.requested_alpha_blend.SetMinMaxEmulationDisabled();
+    }
+    const Shader* fragment_shader = pipeline_cache.GetFragmentShader(fs_config, user_config);
+    const Shader* vs = accelerate ? vertex_shader : pipeline_cache.GetTrivialVertexShader();
+    if (!fragment_shader || !vs) {
+        vertex_batch.clear();
+        return;
+    }
+
+    const MTL::PixelFormat depth_format = depth_texture->pixelFormat();
+    const bool depth_has_stencil = HasStencil(depth_format);
+    auto& attachments = pipeline_info.state.attachments;
+    attachments.color = color_texture ? color_texture->pixelFormat() : MTL::PixelFormatInvalid;
+    attachments.depth = depth_format;
+    attachments.stencil = depth_has_stencil ? depth_format : MTL::PixelFormatInvalid;
+    attachments.sample_count = 1;
+    if (!accelerate) {
+        pipeline_info.state.vertex_layout = software_layout;
+    }
+    MTL::RenderPipelineState* pipeline =
+        pipeline_cache.GetRenderPipeline(*vs, *fragment_shader, pipeline_info);
+    if (!pipeline) {
+        vertex_batch.clear();
+        return;
+    }
+
+    if (dummy_depth) {
+        depth_stencil.value = 0;
+    } else if (!depth_has_stencil) {
+        depth_stencil.stencil_test_enable.Assign(0);
+    }
+    MTL::DepthStencilState* depth_stencil_state =
+        pipeline_cache.GetDepthStencilState(depth_stencil);
+
+    // 4. Stream buffer uploads. Vertex/index data goes last so that nothing can submit the
+    //    command buffer between their Commit() and the draw.
+    SyncLightingLuts();
+    SyncProcTexLuts();
+    if (accelerate && pica.vs_setup.uniforms_dirty) {
+        vs_pica_data.SetFromRegs(pica.vs_setup);
+        pica.vs_setup.uniforms_dirty = false;
+    }
+
+    u32 index_count = 0;
+    u32 index_offset = 0;
+    if (accelerate) {
+        UploadVertexArrays();
+        index_count = UploadIndices(is_indexed, index_offset);
+    } else {
+        const u32 vertex_size = static_cast<u32>(vertex_batch.size() * sizeof(HardwareVertex));
+        auto [buffer, offset, _] = stream_buffer.Map(vertex_size, VERTEX_DATA_ALIGNMENT);
+        std::memcpy(buffer, vertex_batch.data(), vertex_size);
+        stream_buffer.Commit(vertex_size);
+        binding_offsets[0] = offset;
+    }
+
+    // 5. Render pass and encoder.
+    MTL::RenderPassDescriptor* pass = MTL::RenderPassDescriptor::renderPassDescriptor();
+    if (color_texture) {
+        MTL::RenderPassColorAttachmentDescriptor* color = pass->colorAttachments()->object(0);
+        color->setTexture(color_texture);
+        color->setLevel(framebuffer.color_level);
+        color->setLoadAction(MTL::LoadActionLoad);
+        color->setStoreAction(MTL::StoreActionStore);
+    }
+    // The scratch depth buffer is loaded (its contents are irrelevant) rather than cleared so
+    // that consecutive draws can share one render encoder; it is never stored.
+    const MTL::StoreAction depth_store =
+        dummy_depth ? MTL::StoreActionDontCare : MTL::StoreActionStore;
+    MTL::RenderPassDepthAttachmentDescriptor* depth = pass->depthAttachment();
+    depth->setTexture(depth_texture);
+    depth->setLevel(depth_level);
+    depth->setLoadAction(MTL::LoadActionLoad);
+    depth->setStoreAction(depth_store);
+    if (depth_has_stencil) {
+        MTL::RenderPassStencilAttachmentDescriptor* stencil = pass->stencilAttachment();
+        stencil->setTexture(depth_texture);
+        stencil->setLevel(depth_level);
+        stencil->setLoadAction(MTL::LoadActionLoad);
+        stencil->setStoreAction(depth_store);
+    }
+
+    MTL::RenderCommandEncoder* encoder = scheduler.GetRenderEncoder(pass);
+    encoder->setRenderPipelineState(pipeline);
+    encoder->setDepthStencilState(depth_stencil_state);
+
+    // Vulkan-style viewport (y down in framebuffer space): flip with a negative height.
+    const auto viewport = fb_helper.Viewport();
+    encoder->setViewport(MTL::Viewport{
+        .originX = static_cast<double>(viewport.x),
+        .originY = static_cast<double>(viewport.y + viewport.height),
+        .width = static_cast<double>(viewport.width),
+        .height = -static_cast<double>(viewport.height),
+        .znear = 0.0,
+        .zfar = 1.0,
+    });
+    const u32 scissor_left = std::min<u32>(draw_rect.left, target_width);
+    const u32 scissor_bottom = std::min<u32>(draw_rect.bottom, target_height);
+    encoder->setScissorRect(MTL::ScissorRect{
+        .x = scissor_left,
+        .y = scissor_bottom,
+        .width = std::min<u32>(draw_rect.right, target_width) - scissor_left,
+        .height = std::min<u32>(draw_rect.top, target_height) - scissor_bottom,
+    });
+    BindDrawState(encoder, accelerate);
+
+    // 6. Draw.
+    if (accelerate) {
+        const MTL::PrimitiveType type = regs.pipeline.triangle_topology == TriangleTopology::Strip
+                                            ? MTL::PrimitiveTypeTriangleStrip
+                                            : MTL::PrimitiveTypeTriangle;
+        if (index_count > 0) {
+            encoder->drawIndexedPrimitives(type, index_count, MTL::IndexTypeUInt32,
+                                           stream_buffer.Handle(), index_offset);
+        } else if (regs.pipeline.triangle_topology != TriangleTopology::Fan) {
+            encoder->drawPrimitives(type, NS::UInteger{0}, regs.pipeline.num_vertices);
+        }
+    } else {
+        encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger{0},
+                                static_cast<NS::UInteger>(vertex_batch.size()));
+    }
+
+    vertex_batch.clear();
+    vs_data_dirty = false;
+    fs_data_dirty = false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixed-function state
+// ---------------------------------------------------------------------------------------------
+
+void RasterizerMetal::SyncDrawState() {
+    SyncDrawUniforms();
+
+    const auto& framebuffer_regs = regs.framebuffer.framebuffer;
+    const auto& output_merger = regs.framebuffer.output_merger;
+
+    // Culling: not part of Metal pipelines.
+    const bool is_flipped = framebuffer_regs.IsFlipped();
+    cull_mode = MakeCullMode(regs.rasterizer.cull_mode, is_flipped);
+    front_face = MakeWinding(regs.rasterizer.cull_mode);
+
+    // Blending and logic ops are done by the fragment shader (programmable blending, see
+    // Draw()), so fixed-function blending stays disabled. The fields are still filled for the
+    // pipeline key; NoOp only matters without blending (it selects a zero write mask).
+    BlendingState& blending = pipeline_info.state.blending;
+    blending.blend_enable = false;
+    blending.color_blend_eq.Assign(output_merger.alpha_blending.blend_equation_rgb);
+    blending.alpha_blend_eq.Assign(output_merger.alpha_blending.blend_equation_a);
+    blending.src_color_blend_factor.Assign(output_merger.alpha_blending.factor_source_rgb);
+    blending.dst_color_blend_factor.Assign(output_merger.alpha_blending.factor_dest_rgb);
+    blending.src_alpha_blend_factor.Assign(output_merger.alpha_blending.factor_source_a);
+    blending.dst_alpha_blend_factor.Assign(output_merger.alpha_blending.factor_dest_a);
+    blending.logic_op = output_merger.alphablend_enable ? Pica::FramebufferRegs::LogicOp::Copy
+                                                        : output_merger.logic_op.Value();
+    blending.color_write_mask = framebuffer_regs.allow_color_write != 0
+                                    ? (output_merger.depth_color_mask >> 8) & 0xF
+                                    : 0;
+    blending.rgb_blend_emulation.Assign(0);
+    blending.alpha_blend_emulation.Assign(0);
+
+    const auto& blend_const = output_merger.blend_const;
+    blend_color = {blend_const.r / 255.f, blend_const.g / 255.f, blend_const.b / 255.f,
+                   blend_const.a / 255.f};
+
+    // Stencil.
+    const auto& stencil_test = output_merger.stencil_test;
+    depth_stencil.value = 0;
+    depth_stencil.stencil_test_enable.Assign(stencil_test.enable && regs.framebuffer.HasStencil());
+    depth_stencil.stencil_fail_op.Assign(stencil_test.action_stencil_fail);
+    depth_stencil.stencil_pass_op.Assign(stencil_test.action_depth_pass);
+    depth_stencil.stencil_depth_fail_op.Assign(stencil_test.action_depth_fail);
+    depth_stencil.stencil_compare_op.Assign(stencil_test.func);
+    depth_stencil.stencil_compare_mask.Assign(stencil_test.input_mask);
+    depth_stencil.stencil_write_mask.Assign(
+        framebuffer_regs.allow_depth_stencil_write != 0 ? stencil_test.write_mask.Value() : 0);
+    stencil_reference = stencil_test.reference_value;
+
+    // Depth (Vulkan semantics: the test is enabled when testing or writing).
+    const bool depth_test = output_merger.depth_test_enable == 1;
+    depth_stencil.depth_test_enable.Assign(depth_test || output_merger.depth_write_enable == 1);
+    depth_stencil.depth_compare_op.Assign(depth_test ? output_merger.depth_test_func.Value()
+                                                     : Pica::FramebufferRegs::CompareFunc::Always);
+    depth_stencil.depth_write_enable.Assign(framebuffer_regs.allow_depth_stencil_write != 0 &&
+                                            output_merger.depth_write_enable);
+}
+
+MTL::Texture* RasterizerMetal::GetScratchDepthTexture(u32 width, u32 height) {
+    const u64 key = (u64{width} << 32) | height;
+    auto& texture = scratch_depth_textures[key];
+    if (!texture) {
+        MTL::TextureDescriptor* desc = MTL::TextureDescriptor::texture2DDescriptor(
+            MTL::PixelFormatDepth16Unorm, width, height, false);
+        desc->setStorageMode(MTL::StorageModePrivate);
+        desc->setUsage(MTL::TextureUsageRenderTarget);
+        texture = Adopt(instance.GetDevice()->newTexture(desc));
+        ASSERT_MSG(texture, "Unable to create a {}x{} scratch depth texture", width, height);
+        texture->setLabel(MakeNSString("Scratch depth"));
+    }
+    return texture.get();
+}
+
+void RasterizerMetal::BindDrawState(MTL::RenderCommandEncoder* encoder, bool accelerate) {
+    encoder->setCullMode(cull_mode);
+    encoder->setFrontFacingWinding(front_face);
+    encoder->setStencilReferenceValue(stencil_reference);
+    encoder->setBlendColor(blend_color[0], blend_color[1], blend_color[2], blend_color[3]);
+
+    // Uniform blocks (all well below the 4 KiB setBytes limit).
+    encoder->setVertexBytes(&vs_pica_data, sizeof(vs_pica_data), ShaderBinding::VSPicaUniforms);
+    // vs_data with the PICA viewport half size in the std140 padding after flip_viewport, read
+    // by the Metal vertex shaders to snap positions to the 1/16 pixel grid (GetVSUniformBlock).
+    using VSUniformData = Pica::Shader::Generator::VSUniformData;
+    static_assert(offsetof(VSUniformData, clip_coef) == 16);
+    constexpr std::size_t ViewportHalfOffset = 8;
+    std::array<u8, sizeof(VSUniformData)> vs_bytes;
+    std::memcpy(vs_bytes.data(), &vs_data, sizeof(vs_data));
+    const std::array<float, 2> viewport_half{
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_x).ToFloat32(),
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32()};
+    std::memcpy(vs_bytes.data() + ViewportHalfOffset, viewport_half.data(), sizeof(viewport_half));
+    encoder->setVertexBytes(vs_bytes.data(), vs_bytes.size(), ShaderBinding::VSUniforms);
+    encoder->setFragmentBytes(&fs_data, sizeof(fs_data), ShaderBinding::FSUniforms);
+
+    // Vertex buffers.
+    const VertexLayout& layout =
+        accelerate ? pipeline_info.state.vertex_layout : software_layout;
+    for (u32 i = 0; i < layout.binding_count; ++i) {
+        encoder->setVertexBuffer(stream_buffer.Handle(), binding_offsets[i],
+                                 ShaderBinding::VertexBufferBase + i);
+    }
+
+    BindFragmentResources(encoder);
+}
+
+void RasterizerMetal::BindFragmentResources(MTL::RenderCommandEncoder* encoder) {
+    encoder->setFragmentTextures(fragment_resources.textures.data(),
+                                 NS::Range::Make(0, fragment_resources.textures.size()));
+    encoder->setFragmentSamplerStates(fragment_resources.samplers.data(),
+                                      NS::Range::Make(0, fragment_resources.samplers.size()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vertex input
+// ---------------------------------------------------------------------------------------------
+
+void RasterizerMetal::SetupVertexLayout() {
+    const auto& vertex_attributes = regs.pipeline.vertex_attributes;
+    const PAddr base_address = vertex_attributes.GetPhysicalBaseAddress();
+    const u32 vertex_num = vertex_info.vs_input_index_max - vertex_info.vs_input_index_min + 1;
+
+    // Start from a zeroed layout so that equal layouts hash equally.
+    VertexLayout& layout = pipeline_info.state.vertex_layout;
+    layout = VertexLayout{};
+    layout.attribute_count = 16;
+    enable_attributes.fill(false);
+    loader_uploads.clear();
+
+    /**
+     * The 3DS has 12 attribute loaders, the equivalent of vertex buffer bindings. Each one
+     * interleaves a list of attributes (or padding). Metal wants 4-byte aligned strides and
+     * attribute offsets, so loaders with unaligned attributes are repacked on upload.
+     **/
+    for (const auto& loader : vertex_attributes.attribute_loaders) {
+        if (loader.component_count == 0 || loader.byte_count == 0) {
+            continue;
+        }
+        if (layout.binding_count + 1 >= MAX_VERTEX_BINDINGS) {
+            LOG_ERROR(Render, "Too many vertex attribute loaders");
+            break;
+        }
+
+        struct Attribute {
+            u32 input_reg;
+            Pica::PipelineRegs::VertexAttributeFormat format;
+            u32 size;
+            u32 src_offset;
+            u32 bytes;
+        };
+        std::array<Attribute, 12> attributes{};
+        u32 num_attributes = 0;
+        bool aligned = true;
+        u32 offset = 0;
+        for (u32 comp = 0; comp < loader.component_count && comp < 12; comp++) {
+            const u32 attribute_index = loader.GetComponent(comp);
+            if (attribute_index >= 12) {
+                // Attribute ids 12 to 15 signify 4, 8, 12 and 16-byte paddings respectively.
+                offset = Common::AlignUp(offset, 4);
+                offset += (attribute_index - 11) * 4;
+                continue;
+            }
+            const u32 size = vertex_attributes.GetNumElements(attribute_index);
+            if (size == 0) {
+                continue;
+            }
+            offset =
+                Common::AlignUp(offset, vertex_attributes.GetElementSizeInBytes(attribute_index));
+            const u32 bytes = vertex_attributes.GetStride(attribute_index);
+            attributes[num_attributes++] = Attribute{
+                .input_reg = regs.vs.GetRegisterForAttribute(attribute_index),
+                .format = vertex_attributes.GetFormat(attribute_index),
+                .size = size,
+                .src_offset = offset,
+                .bytes = bytes,
+            };
+            aligned &= offset % 4 == 0 && offset + bytes <= loader.byte_count;
+            offset += bytes;
+        }
+
+        LoaderUpload upload{};
+        upload.src_addr =
+            base_address + loader.data_offset + vertex_info.vs_input_index_min * loader.byte_count;
+        upload.src_stride = loader.byte_count;
+        upload.num_attributes = num_attributes;
+        upload.repack = !aligned;
+        u32 dst_offset = 0;
+        for (u32 i = 0; i < num_attributes; ++i) {
+            const Attribute& attr = attributes[i];
+            if (upload.repack) {
+                dst_offset = Common::AlignUp(dst_offset, 4);
+            } else {
+                dst_offset = attr.src_offset;
+            }
+            upload.src_offsets[i] = static_cast<u8>(attr.src_offset);
+            upload.dst_offsets[i] = static_cast<u8>(dst_offset);
+            upload.sizes[i] = static_cast<u8>(attr.bytes);
+
+            if (attr.input_reg < enable_attributes.size()) {
+                VertexAttribute& attribute = layout.attributes[attr.input_reg];
+                attribute.binding.Assign(layout.binding_count);
+                attribute.location.Assign(attr.input_reg);
+                attribute.offset.Assign(dst_offset);
+                attribute.type.Assign(attr.format);
+                attribute.size.Assign(attr.size);
+                enable_attributes[attr.input_reg] = true;
+            }
+            dst_offset += attr.bytes;
+        }
+        upload.dst_stride = upload.repack ? Common::AlignUp(std::max(dst_offset, 1u), 4)
+                                          : Common::AlignUp(static_cast<u32>(loader.byte_count), 4);
+        loader_uploads.push_back(upload);
+
+        // The vertex data may have been written by the GPU.
+        res_cache.FlushRegion(upload.src_addr, loader.byte_count * vertex_num);
+
+        VertexBinding& binding = layout.bindings[layout.binding_count];
+        binding.binding.Assign(layout.binding_count);
+        binding.fixed.Assign(0);
+        binding.byte_count.Assign(upload.dst_stride);
+        ++layout.binding_count;
+    }
+
+    // The last binding holds the default attribute (offset 0) and the fixed attributes.
+    static constexpr Common::Vec4f default_attrib{0.f, 0.f, 0.f, 1.f};
+    fixed_attributes[0] = default_attrib;
+    u32 fixed_count = 1;
+    for (u32 i = 0; i < 16; i++) {
+        if (!vertex_attributes.IsDefaultAttribute(i)) {
+            continue;
+        }
+        const u32 reg = regs.vs.GetRegisterForAttribute(i);
+        if (reg >= enable_attributes.size() || enable_attributes[reg]) {
+            continue;
+        }
+        const auto& attr = pica.input_default_attributes[i];
+        fixed_attributes[fixed_count] = {attr.x.ToFloat32(), attr.y.ToFloat32(),
+                                         attr.z.ToFloat32(), attr.w.ToFloat32()};
+        VertexAttribute& attribute = layout.attributes[reg];
+        attribute.binding.Assign(layout.binding_count);
+        attribute.location.Assign(reg);
+        attribute.offset.Assign(fixed_count * sizeof(Common::Vec4f));
+        attribute.type.Assign(Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        attribute.size.Assign(4);
+        enable_attributes[reg] = true;
+        ++fixed_count;
+    }
+    // Unused attributes read the default attribute, in case the shader uses them anyway.
+    for (u32 i = 0; i < 16; i++) {
+        if (enable_attributes[i]) {
+            continue;
+        }
+        VertexAttribute& attribute = layout.attributes[i];
+        attribute.binding.Assign(layout.binding_count);
+        attribute.location.Assign(i);
+        attribute.offset.Assign(0);
+        attribute.type.Assign(Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        attribute.size.Assign(4);
+    }
+    fixed_attribute_bytes = fixed_count * sizeof(Common::Vec4f);
+
+    VertexBinding& binding = layout.bindings[layout.binding_count];
+    binding.binding.Assign(layout.binding_count);
+    binding.fixed.Assign(1);
+    binding.byte_count.Assign(fixed_attribute_bytes);
+    ++layout.binding_count;
+}
+
+void RasterizerMetal::UploadVertexArrays() {
+    const u32 vertex_num = vertex_info.vs_input_index_max - vertex_info.vs_input_index_min + 1;
+
+    u32 total_size = 0;
+    for (const LoaderUpload& upload : loader_uploads) {
+        total_size += Common::AlignUp<u32>(upload.dst_stride * vertex_num, VERTEX_DATA_ALIGNMENT);
+    }
+
+    if (total_size > 0) {
+        auto [array_ptr, array_offset, _] = stream_buffer.Map(total_size, VERTEX_DATA_ALIGNMENT);
+        u32 buffer_offset = 0;
+        for (std::size_t binding = 0; binding < loader_uploads.size(); ++binding) {
+            const LoaderUpload& upload = loader_uploads[binding];
+            u8* dst_ptr = array_ptr + buffer_offset;
+            const u32 data_size = upload.src_stride * vertex_num;
+
+            const MemoryRef src_ref = memory.GetPhysicalRef(upload.src_addr);
+            const u8* src_ptr = src_ref.GetPtr();
+            u32 available = src_ptr ? static_cast<u32>(std::min<u64>(src_ref.GetSize(), data_size))
+                                    : 0;
+            if (available < data_size) {
+                LOG_ERROR(Render,
+                          "Vertex buffer size {} exceeds available space {} at address {:#010X}",
+                          data_size, available, upload.src_addr);
+                std::memset(dst_ptr, 0, upload.dst_stride * vertex_num);
+            }
+            const u32 available_vertices = available / upload.src_stride;
+
+            if (!upload.repack && upload.dst_stride == upload.src_stride) {
+                std::memcpy(dst_ptr, src_ptr, available_vertices * upload.src_stride);
+            } else if (!upload.repack) {
+                for (u32 vertex = 0; vertex < available_vertices; vertex++) {
+                    std::memcpy(dst_ptr + vertex * upload.dst_stride,
+                                src_ptr + vertex * upload.src_stride, upload.src_stride);
+                }
+            } else {
+                for (u32 vertex = 0; vertex < available_vertices; vertex++) {
+                    const u8* src_vertex = src_ptr + vertex * upload.src_stride;
+                    u8* dst_vertex = dst_ptr + vertex * upload.dst_stride;
+                    for (u32 i = 0; i < upload.num_attributes; ++i) {
+                        const u32 size = std::min<u32>(
+                            upload.sizes[i],
+                            upload.src_stride - std::min<u32>(upload.src_offsets[i],
+                                                              upload.src_stride));
+                        std::memcpy(dst_vertex + upload.dst_offsets[i],
+                                    src_vertex + upload.src_offsets[i], size);
+                    }
+                }
+            }
+
+            binding_offsets[binding] = array_offset + buffer_offset;
+            buffer_offset +=
+                Common::AlignUp<u32>(upload.dst_stride * vertex_num, VERTEX_DATA_ALIGNMENT);
+        }
+        stream_buffer.Commit(buffer_offset);
+    }
+
+    auto [fixed_ptr, fixed_offset, _] =
+        stream_buffer.Map(fixed_attribute_bytes, VERTEX_DATA_ALIGNMENT);
+    std::memcpy(fixed_ptr, fixed_attributes.data(), fixed_attribute_bytes);
+    stream_buffer.Commit(fixed_attribute_bytes);
+    binding_offsets[loader_uploads.size()] = fixed_offset;
+}
+
+u32 RasterizerMetal::UploadIndices(bool is_indexed, u32& index_offset) {
+    const auto topology = regs.pipeline.triangle_topology.Value();
+    const bool is_fan = topology == TriangleTopology::Fan;
+    if (!is_indexed && !is_fan) {
+        return 0;
+    }
+
+    const u32 count = regs.pipeline.num_vertices;
+    const u32 index_count = is_fan ? (count >= 3 ? (count - 2) * 3 : 0) : count;
+    if (index_count == 0) {
+        return 0;
+    }
+
+    const u32 base = vertex_info.vs_input_index_min;
+    const bool index_u16 = regs.pipeline.index_array.format != 0;
+    const u8* index_data =
+        is_indexed
+            ? memory.GetPhysicalPointer(regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
+                                        regs.pipeline.index_array.offset)
+            : nullptr;
+    // Indices are rebased to the uploaded vertex range and widened to u32 (Metal has no u8
+    // indices, and u32 keeps 0xFFFF from acting as a strip restart index).
+    const auto fetch = [&](u32 i) -> u32 {
+        if (!is_indexed) {
+            return i;
+        }
+        u32 index;
+        if (index_u16) {
+            u16 value;
+            std::memcpy(&value, index_data + i * 2, sizeof(value));
+            index = value;
+        } else {
+            index = index_data[i];
+        }
+        return index - base;
+    };
+
+    const u32 size = index_count * sizeof(u32);
+    auto [ptr, offset, _] = stream_buffer.Map(size, VERTEX_DATA_ALIGNMENT);
+    u32* indices = reinterpret_cast<u32*>(ptr);
+    if (is_fan) {
+        // Fan (v0, v1, v2), (v0, v2, v3), ... as a list, same winding as the PICA assembler.
+        const u32 first = fetch(0);
+        for (u32 i = 0; i + 2 < count; ++i) {
+            indices[i * 3 + 0] = first;
+            indices[i * 3 + 1] = fetch(i + 1);
+            indices[i * 3 + 2] = fetch(i + 2);
+        }
+    } else {
+        for (u32 i = 0; i < count; ++i) {
+            indices[i] = fetch(i);
+        }
+    }
+    stream_buffer.Commit(size);
+    index_offset = offset;
+    return index_count;
+}
+
+void RasterizerMetal::MakeSoftwareVertexLayout() {
+    // Matches HardwareVertex and the ATTRIBUTE_* locations of the trivial vertex shader.
+    constexpr std::array<u32, 8> sizes = {4, 4, 2, 2, 2, 1, 4, 3};
+    static_assert(sizeof(HardwareVertex) % 4 == 0);
+
+    software_layout = VertexLayout{};
+    software_layout.binding_count = 1;
+    software_layout.attribute_count = 8;
+
+    VertexBinding& binding = software_layout.bindings[0];
+    binding.binding.Assign(0);
+    binding.fixed.Assign(0);
+    binding.byte_count.Assign(sizeof(HardwareVertex));
+
+    u32 offset = 0;
+    for (u32 i = 0; i < sizes.size(); i++) {
+        VertexAttribute& attribute = software_layout.attributes[i];
+        attribute.binding.Assign(0);
+        attribute.location.Assign(i);
+        attribute.offset.Assign(offset);
+        attribute.type.Assign(Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        attribute.size.Assign(sizes[i]);
+        offset += sizes[i] * sizeof(float);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature hooks: textures (Agent E), shadow / LUTs (Agent F)
+// ---------------------------------------------------------------------------------------------
+
+void RasterizerMetal::SyncTextureUnits(const Framebuffer& framebuffer) {
+    // TODO(Agent E): bind the textures of the enabled units (res_cache.GetTextureSurface,
+    // res_cache.GetSampler), cube maps, the tex_color copy for feedback loops, tex_normal.
+    // For now: dummies whose types match what the fragment shader declares for tex0.
+    using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
+    switch (regs.texturing.texture0.type.Value()) {
+    case TextureType::TextureCube:
+        fragment_resources.textures[ShaderBinding::Tex0] =
+            res_cache.GetSurface(VideoCore::NULL_SURFACE_CUBE_ID).Texture();
+        break;
+    case TextureType::Shadow2D:
+        fragment_resources.textures[ShaderBinding::Tex0] = dummy_uint_texture.get();
+        break;
+    case TextureType::ShadowCube:
+        for (u32 face = 0; face < 6; ++face) {
+            fragment_resources.textures[ShaderBinding::Tex0 + face] = dummy_uint_texture.get();
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void RasterizerMetal::SyncUtilityTextures(const Framebuffer& framebuffer) {
+    // TODO(Agent F): shadow reading (storage view of the shadow texture).
+    if (regs.framebuffer.IsShadowRendering() && framebuffer.Attachment(SurfaceType::Color)) {
+        fragment_resources.textures[ShaderBinding::ShadowBuffer] =
+            framebuffer.Attachment(SurfaceType::Color);
+    }
+}
+
+void RasterizerMetal::SyncLightingLuts() {
+    // TODO(Agent F): upload pica.lighting.luts / pica.fog.lut into texture_lf_buffer (RG32Float:
+    // value, difference) and set fs_data.lighting_lut_offset / fog_lut_offset in texels, like
+    // RasterizerVulkan::SyncAndUploadLUTsLF.
+}
+
+void RasterizerMetal::SyncProcTexLuts() {
+    // TODO(Agent F): upload the proctex noise/color map/alpha map (RG32Float) and color/diff
+    // (RGBA32Float) tables into texture_buffer and set the fs_data offsets, like
+    // RasterizerVulkan::SyncAndUploadLUTs.
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rasterizer cache forwarding
+// ---------------------------------------------------------------------------------------------
 
 void RasterizerMetal::FlushAll() {
     res_cache.FlushAll();
@@ -60,10 +850,6 @@ bool RasterizerMetal::AccelerateTextureCopy(const Pica::DisplayTransferConfig& c
 
 bool RasterizerMetal::AccelerateFill(const Pica::MemoryFillConfig& config) {
     return res_cache.AccelerateFill(config);
-}
-
-bool RasterizerMetal::AccelerateDrawBatch(bool) {
-    return false;
 }
 
 } // namespace Metal

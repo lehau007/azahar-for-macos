@@ -392,7 +392,8 @@ TEST_CASE("GPU-rendered frame is presented without a CPU round trip", "[metal][t
             const auto rect =
                 PixelRect(fb, (i * 37) % 200, (i * 53) % 360, (i * 37) % 200 + 40,
                           (i * 53) % 360 + 40,
-                          {(i % 3) / 2.f, (i % 4) / 3.f, (i % 5) / 4.f, 1.f});
+                          // No component may be exactly x.5 / 255 (software rounding noise).
+                          {(i % 3) * 127 / 255.f, (i % 4) / 3.f, (i % 5) * 63 / 255.f, 1.f});
             vertices.insert(vertices.end(), rect.begin(), rect.end());
         }
         for (std::size_t i = 0; i < vertices.size(); i += 3) {

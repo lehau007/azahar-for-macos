@@ -177,9 +177,14 @@ ShaderCompileResult CompileFragmentShader(const Instance& instance,
     const bool proctex_mip_linear =
         config.proctex.enable && (config.proctex.lut_filter == ProcTexFilter::LinearMipmapLinear ||
                                   config.proctex.lut_filter == ProcTexFilter::NearestMipmapLinear);
+    //  - every shader that writes a color/depth attachment: the Metal output merger emulation
+    //    (blending and logic ops through framebuffer fetch, exact truncation to the color and
+    //    depth formats) exists only in the GLSL generator (FragmentModule::WriteMetalOutputMerger,
+    //    WriteMetalDepthOutput). Only shadow rendering shaders can take the sirit path.
+    const bool metal_output_merger = !config.framebuffer.shadow_rendering;
     const bool use_spirv = profile.vk_use_spirv_generator &&
                            !config.UsesSpirvIncompatibleConfig() && !user.use_custom_normal &&
-                           !proctex_mip_linear;
+                           !proctex_mip_linear && !metal_output_merger;
     if (use_spirv) {
         const std::vector<u32> spirv = Generator::SPIRV::GenerateFragmentShader(config, profile);
         return CompileSpirv(instance, spirv, ShaderStage::Fragment);
@@ -235,6 +240,7 @@ ExtraVSConfig PipelineCache::CalcExtraConfig(const PicaVSConfig& config) const {
     extra.use_geometry_shader = false;
     extra.sanitize_mul = profile.enable_accurate_mul;
     extra.separable_shader = true;
+    extra.snap_vertices = true;
     extra.load_flags.fill(AttribLoadFlags::Float);
 
     // Metal has no "scaled" vertex formats: integer attributes are read as int/uint vectors and

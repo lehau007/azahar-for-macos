@@ -24,6 +24,9 @@ using CompareFunc = FramebufferRegs::CompareFunc;
 namespace {
 
 constexpr Tolerance EXACT{0, 0.};
+/// Flat depth: the software rasterizer's (z*w0 + z*w1 + z*w2) / wsum is not exactly z, so its
+/// truncation to D24 is off by one on some pixels.
+constexpr Tolerance FLAT_DEPTH{1, 0.};
 
 void DepthTest(Pica::RegsInternal& regs, CompareFunc func) {
     auto& om = regs.framebuffer.output_merger;
@@ -83,7 +86,7 @@ void CheckRegionsEqual(const DualResult& result, std::span<const Region> regions
 TEST_CASE("Memory fill clears, then draws test against the cleared depth", "[metal][t6]") {
     REQUIRE_METAL_DEVICE();
     const FramebufferSetup fb{};
-    const Tolerance depth_tolerance = EXACT;
+    const Tolerance depth_tolerance = FLAT_DEPTH;
     CheckFramebufferScenario(CurrentTestName(), fb,
                              [&](EmuEnv& env, Backend& backend) {
                                  // Game-style clear: color 0x204060FF, depth 1.0 / stencil 0.
@@ -186,7 +189,7 @@ TEST_CASE("Partial flush exposes only rendered data in the flushed range", "[met
 TEST_CASE("CPU writes into the depth buffer between draws", "[metal][t6]") {
     REQUIRE_METAL_DEVICE();
     const FramebufferSetup fb{};
-    const Tolerance depth_tolerance = EXACT;
+    const Tolerance depth_tolerance = FLAT_DEPTH;
     CheckFramebufferScenario(
         CurrentTestName(), fb,
         [&](EmuEnv& env, Backend& backend) {
@@ -228,7 +231,7 @@ TEST_CASE("Framebuffer memory reused with a different format", "[metal][t6]") {
     const auto scenario = [&](EmuEnv& env, Backend& backend) {
         DrawBlocks(env, backend, first, 7);
         DrawWithDefaultState(env, backend, second,
-                             PixelRect(second, 8, 40, 56, 88, {0.f, 1.f, 0.5f, 1.f}));
+                             PixelRect(second, 8, 40, 56, 88, {0.f, 1.f, 128.f / 255.f, 1.f}));
     };
     const auto result = RunBoth(scenario, regions, 25);
     const std::array<FramebufferSetup, 1> fbs{second};

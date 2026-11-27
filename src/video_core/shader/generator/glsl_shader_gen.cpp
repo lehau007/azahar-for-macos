@@ -78,6 +78,33 @@ constexpr std::string_view PositionOutput =
     "    gl_Position = vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w);\n";
 #endif
 
+/// Metal only: the vs_data block with the PICA viewport half size (stored in the std140 padding
+/// after flip_viewport, so the layout of the other members is unchanged) and the vertex snapping
+/// helper. The other backends keep using VSUniformBlockDef unchanged.
+static std::string GetVSUniformBlock(bool snap_vertices) {
+    std::string block{VSUniformBlockDef};
+    if (!snap_vertices) {
+        return block;
+    }
+    constexpr std::string_view anchor = "    bool flip_viewport;\n";
+    block.replace(block.find(anchor), anchor.size(),
+                  "    bool flip_viewport;\n    vec2 pica_viewport_half;\n");
+    block += R"(
+// The PICA rasterizer works on 12.4 fixed point screen coordinates (rounded to 1/16 pixel).
+// Snapping the vertices to that grid makes the host GPU rasterize and interpolate the same
+// triangles. The viewport corner is an integer, so it does not affect the snapping.
+vec4 SnapToPicaSubpixels(vec4 vtx_pos) {
+    if (vtx_pos.w > 0.0 && pica_viewport_half.x > 0.0 && pica_viewport_half.y > 0.0) {
+        vec2 screen = (vtx_pos.xy / vtx_pos.w + 1.0) * pica_viewport_half;
+        screen = floor(screen * 16.0 + 0.5) / 16.0;
+        vtx_pos.xy = (screen / pica_viewport_half - 1.0) * vtx_pos.w;
+    }
+    return vtx_pos;
+}
+)";
+    return block;
+}
+
 static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_planes,
                                                  bool separable_shader) {
     std::string out;
@@ -116,7 +143,8 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
     return out;
 }
 
-std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader) {
+std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader,
+                                        bool snap_vertices) {
     std::string out;
     if (separable_shader) {
         out += "#extension GL_ARB_separate_shader_objects : enable\n";
@@ -135,7 +163,7 @@ std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_sha
                     ATTRIBUTE_TEXCOORD2, ATTRIBUTE_TEXCOORD0_W, ATTRIBUTE_NORMQUAT, ATTRIBUTE_VIEW);
 
     out += GetVertexInterfaceDeclaration(true, use_clip_planes, separable_shader);
-    out += VSUniformBlockDef;
+    out += GetVSUniformBlock(snap_vertices);
 
     out += R"(
 void main() {
@@ -147,7 +175,11 @@ void main() {
     normquat = vert_normquat;
     view = vert_view;
     vec4 vtx_pos = SanitizeVertex(vert_position);
-    if (flip_viewport) {
+)";
+    if (snap_vertices) {
+        out += "    vtx_pos = SnapToPicaSubpixels(vtx_pos);\n";
+    }
+    out += R"(    if (flip_viewport) {
         vtx_pos.y = -vtx_pos.y;
     }
 )";
@@ -189,7 +221,7 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
     }
 
     out += VSPicaUniformBlockDef;
-    out += VSUniformBlockDef;
+    out += GetVSUniformBlock(extra.snap_vertices);
 
     std::array<bool, 16> used_regs{};
     const auto get_input_reg = [&used_regs](u32 reg) {
@@ -269,6 +301,9 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
                semantic(VSOutputAttributes::POSITION_Z) + ", " +
                semantic(VSOutputAttributes::POSITION_W) + ");\n";
         out += "    vtx_pos = SanitizeVertex(vtx_pos);\n";
+        if (extra.snap_vertices) {
+            out += "    vtx_pos = SnapToPicaSubpixels(vtx_pos);\n";
+        }
         out += "    if (flip_viewport) {\n";
         out += "        vtx_pos.y = -vtx_pos.y;\n";
         out += "    }\n";

@@ -4,10 +4,14 @@
 
 #pragma once
 
+#include <array>
+#include <unordered_map>
+#include <vector>
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/renderer_metal/mtl_pipeline_cache.h"
 #include "video_core/renderer_metal/mtl_stream_buffer.h"
 #include "video_core/renderer_metal/mtl_texture_runtime.h"
+#include "video_core/shader/generator/shader_uniforms.h"
 
 namespace VideoCore {
 class CustomTexManager;
@@ -34,6 +38,11 @@ struct ScreenInfo {
 /// Hardware rasterizer. The constructor signature and the RasterizerInterface overrides are
 /// the contract used by the tests; everything else is up to the owner.
 /// Owner: Agent D (core), Agents E/F (feature sections).
+///
+/// Draw flow (see Draw()): every step that may touch the rasterizer cache or a stream buffer
+/// (both can end the current encoder or submit the command buffer) runs first; the render encoder
+/// is acquired last and ALL encoder state is bound again for every draw, so nothing is cached
+/// across encoder changes.
 class RasterizerMetal : public VideoCore::RasterizerAccelerated {
 public:
     explicit RasterizerMetal(Memory::MemorySystem& memory, Pica::PicaCore& pica,
@@ -71,12 +80,111 @@ public:
     }
 
 private:
+    /// Fragment-stage resources bound for a draw. Filled by the Sync* hooks before the encoder
+    /// is acquired, bound by BindFragmentResources(). Every slot the generated fragment shaders
+    /// may declare (ShaderBinding) always holds a valid object (dummies when unused).
+    struct FragmentResources {
+        static constexpr u32 NumTextures = ShaderBinding::LutRGBA + 1;
+        std::array<MTL::Texture*, NumTextures> textures{};
+        std::array<MTL::SamplerState*, NumTextures> samplers{};
+    };
+
+    /// Where the vertex data of one PICA attribute loader comes from and goes to.
+    struct LoaderUpload {
+        PAddr src_addr;
+        u32 src_stride; ///< loader.byte_count
+        u32 dst_stride; ///< 4-byte aligned host stride
+        u32 num_attributes;
+        std::array<u8, 12> src_offsets; ///< attribute offsets inside the PICA vertex
+        std::array<u8, 12> dst_offsets; ///< attribute offsets inside the host vertex
+        std::array<u8, 12> sizes;       ///< attribute sizes in bytes
+        bool repack;                    ///< false: rows can be copied as a whole
+    };
+
+    // ---- Core draw path (Agent D) ----
+
+    /// Common draw path of the software (vertex_batch) and the hardware vertex shader path.
+    void Draw(bool accelerate, bool is_indexed);
+
+    /// Translates the fixed-function PICA state into the pipeline / depth-stencil keys and the
+    /// dynamic encoder state.
+    void SyncDrawState();
+
+    /// Builds the vertex layout of the PICA attribute loaders (no memory is written yet).
+    void SetupVertexLayout();
+
+    /// Copies the vertex arrays and the fixed attributes into the stream buffer.
+    void UploadVertexArrays();
+
+    /// Writes the index buffer of a hardware draw (rebased, u32, fans converted to lists).
+    /// Returns the number of indices; 0 when the draw needs no index buffer.
+    u32 UploadIndices(bool is_indexed, u32& index_offset);
+
+    /// Layout of the vertices produced by the software vertex shader (HardwareVertex).
+    void MakeSoftwareVertexLayout();
+
+    /// Depth attachment for draws without a depth buffer (the generated fragment shaders always
+    /// write depth, which Metal rejects without a depth attachment). One per size, never stored.
+    MTL::Texture* GetScratchDepthTexture(u32 width, u32 height);
+
+    /// Binds every piece of encoder state needed by the draw.
+    void BindDrawState(MTL::RenderCommandEncoder* encoder, bool accelerate);
+    void BindFragmentResources(MTL::RenderCommandEncoder* encoder);
+
+    // ---- Feature hooks (fill in, keep small) ----
+
+    /// Agent E: texture units 0-2 (2D, cube, shadow), tex_color, custom normal maps, with
+    /// feedback-loop handling (texture == color attachment). Currently binds dummies matching
+    /// the texture types the fragment shader declares.
+    void SyncTextureUnits(const Framebuffer& framebuffer);
+
+    /// Agent F: shadow_buffer (shadow rendering / shadow reading). Currently binds a dummy (or
+    /// the storage view of the color buffer when shadow rendering).
+    void SyncUtilityTextures(const Framebuffer& framebuffer);
+
+    /// Agent F: lighting + fog LUTs (texture_buffer_lut_lf) and proctex LUTs
+    /// (texture_buffer_lut_rg / _rgba). Must update the fs_data offsets. Currently a no-op: the
+    /// LUT texture buffers are bound but not filled.
+    void SyncLightingLuts();
+    void SyncProcTexLuts();
+
+private:
     const Instance& instance;
     Scheduler& scheduler;
     PipelineCache pipeline_cache;
     TextureRuntime runtime;
     RasterizerCache res_cache;
     u64 accelerated_draw_count{};
+
+    StreamBuffer stream_buffer;      ///< vertices and indices
+    StreamBuffer texture_lf_buffer;  ///< lighting + fog LUTs (RG32Float)
+    StreamBuffer texture_buffer;     ///< proctex LUTs (RG32Float / RGBA32Float)
+    Ref<MTL::Texture> texture_lf_view;
+    Ref<MTL::Texture> texture_rg_view;
+    Ref<MTL::Texture> texture_rgba_view;
+    Ref<MTL::Texture> dummy_uint_texture; ///< r32uint, for usampler2D / shadow image slots
+    std::unordered_map<u64, Ref<MTL::Texture>> scratch_depth_textures; ///< key: width << 32 | height
+
+    // Per-draw state (rebuilt every draw).
+    PipelineInfo pipeline_info{};
+    DepthStencilState depth_stencil{};
+    VertexLayout software_layout{};
+    const Shader* vertex_shader{};
+    FragmentResources fragment_resources{};
+    u32 stencil_reference{};
+    std::array<float, 4> blend_color{};
+    MTL::CullMode cull_mode{MTL::CullModeNone};
+    MTL::Winding front_face{MTL::WindingCounterClockwise};
+
+    // Hardware vertex path.
+    VertexArrayInfo vertex_info{};
+    std::array<bool, 16> enable_attributes{};
+    std::array<u32, MAX_VERTEX_BINDINGS> binding_offsets{};
+    std::vector<LoaderUpload> loader_uploads;
+    std::array<Common::Vec4f, 17> fixed_attributes{}; ///< default attribute + 16 fixed ones
+    u32 fixed_attribute_bytes{};
+
+    Pica::Shader::Generator::VSPicaUniformData vs_pica_data{};
 };
 
 } // namespace Metal

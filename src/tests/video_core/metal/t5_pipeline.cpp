@@ -255,7 +255,8 @@ TEST_CASE("Matrix vertex shader with uniforms and perspective", "[metal][t5][t5p
     quad(-0.5f, {0.f, 0.f, 1.f, 1.f}, 0.4f);
     const auto matrix =
         Multiply(Perspective(0.5f, 10.f, 1.2f), RotateTranslate(angle, -3.f));
-    const Tolerance depth_tolerance{4, 0.015};
+    // D24: see DepthTolerance in t5_raster_core.cpp (software rasterizer fill-rule bias).
+    const Tolerance depth_tolerance{48, 0.015};
     CheckFramebufferScenario(
         fmt::format("{}_{}", CurrentTestName(), static_cast<int>(angle * 10)), fb,
         PipelineScenario(fb, {ClearDepthDraw(),

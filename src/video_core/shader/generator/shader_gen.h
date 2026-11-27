@@ -158,6 +158,9 @@ struct ExtraVSConfig {
     u8 use_geometry_shader;
     u8 sanitize_mul;
     u8 separable_shader;
+    /// Metal only: snap the positions to the PICA 1/16 pixel rasterizer grid (needs
+    /// vs_data.pica_viewport_half, see GLSL::GetVSUniformBlock). Zero for the other backends.
+    u8 snap_vertices{};
 
     // Load operations to apply to the input vertex data
     std::array<AttribLoadFlags, 16> load_flags;

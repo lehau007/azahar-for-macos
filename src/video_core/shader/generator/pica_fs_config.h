@@ -73,6 +73,13 @@ struct FramebufferConfig {
         BitField<6, 4, Pica::FramebufferRegs::LogicOp> logic_op;
         BitField<10, 1, u32> shadow_rendering;
         BitField<11, 1, u32> alphablend_enable;
+        // Color and depth buffer formats. Only filled by backends that emulate the output merger
+        // in the fragment shader (Metal: blending and logic ops through framebuffer fetch, exact
+        // truncation to the color and depth formats). Always zero for the other backends, so
+        // their configs, hashes and disk caches are unchanged (not part of StructHash for the
+        // same reason).
+        BitField<12, 3, Pica::FramebufferRegs::ColorFormat> color_format;
+        BitField<15, 2, Pica::FramebufferRegs::DepthFormat> depth_format;
     };
     BlendConfig requested_rgb_blend{};
     BlendConfig requested_alpha_blend{};

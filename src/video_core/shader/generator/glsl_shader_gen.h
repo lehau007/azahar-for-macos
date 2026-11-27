@@ -39,7 +39,10 @@ namespace Pica::Shader::Generator::GLSL {
  * and directly passes them to the fragment shader.
  * @returns String of the shader source code
  */
-std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader);
+/// snap_vertices (Metal only): snap the positions to the PICA 1/16 pixel grid, reads
+/// vs_data.pica_viewport_half (std140 padding after flip_viewport).
+std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader,
+                                        bool snap_vertices = false);
 
 /**
  * Generates the GLSL vertex shader program source code for the given VS program

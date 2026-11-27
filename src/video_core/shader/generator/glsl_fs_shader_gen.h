@@ -38,6 +38,14 @@ private:
     /// Writes the code to emulate logic ops in the fragment shader
     void WriteLogicOp();
 
+    /// Metal: the whole PICA output merger (alpha blending or logic op) on 8-bit integer channels,
+    /// with the destination read through framebuffer fetch, and exact truncation to the color
+    /// buffer format, matching the software rasterizer bit for bit.
+    void WriteMetalOutputMerger();
+
+    /// Metal: writes gl_FragDepth truncated to the depth buffer precision like the PICA.
+    void WriteMetalDepthOutput();
+
     /// Writes the code to emulate PICA min/max blending factors
     void WriteBlending();
 
@@ -90,6 +98,12 @@ private:
     bool use_blend_fallback{};
     bool use_fragment_shader_interlock{};
     bool use_fragment_shader_barycentric{};
+    bool use_framebuffer_fetch{}; ///< Metal: `fb_color` subpass input ([[color(0)]])
+    bool metal_output_merger{};   ///< Metal: output merger emulated in the shader
+    /// Metal: blend configs as requested by the guest (before ApplyProfile, which may disable
+    /// min/max emulation and lose the equation).
+    BlendConfig metal_rgb_blend{};
+    BlendConfig metal_alpha_blend{};
 };
 
 /**
