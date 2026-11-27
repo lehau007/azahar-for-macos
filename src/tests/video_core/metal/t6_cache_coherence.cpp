@@ -37,7 +37,7 @@ void DepthTest(Pica::RegsInternal& regs, CompareFunc func) {
 
 /// A pattern of flat 8x8-aligned blocks (exact under any resolution scale).
 void DrawBlocks(EmuEnv& env, Backend& backend, const FramebufferSetup& fb, u32 seed,
-                const StateTweak& tweak = {}) {
+                const StateTweak& tweak = {}, u32 depth_steps = 1000) {
     std::vector<Pica::OutputVertex> vertices;
     for (u32 by = 0; by < fb.height / 8; ++by) {
         for (u32 bx = 0; bx < fb.width / 8; ++bx) {
@@ -47,7 +47,7 @@ void DrawBlocks(EmuEnv& env, Backend& backend, const FramebufferSetup& fb, u32 s
             }
             const Common::Vec4f color{(h & 0xFF) / 255.f, ((h >> 8) & 0xFF) / 255.f,
                                       ((h >> 16) & 0xFF) / 255.f, ((h >> 24) & 0xFF) / 255.f};
-            const float z = -static_cast<float>((h >> 4) % 1000) / 1000.f;
+            const float z = -static_cast<float>((h >> 4) % depth_steps) / depth_steps;
             const auto rect = PixelRect(fb, bx * 8, by * 8, bx * 8 + 8, by * 8 + 8, color, z);
             vertices.insert(vertices.end(), rect.begin(), rect.end());
         }
@@ -352,15 +352,20 @@ TEST_CASE("Depth buffer sampled as a color texture", "[metal][t6][tex]") {
     const std::array<Region, 1> regions{{{fb.color_addr, fb.ColorSize()}}};
     const auto scenario = [&](EmuEnv& env, Backend& backend) {
         backend.MemoryFill(MakeFill(target.depth_addr, target.DepthSize(), 0x00FFFFFF, 32));
-        DrawBlocks(env, backend, target, 10, [](Pica::RegsInternal& regs) {
-            DepthTest(regs, CompareFunc::Always);
-            auto& st = regs.framebuffer.output_merger.stencil_test;
-            st.enable.Assign(1);
-            st.func.Assign(CompareFunc::Always);
-            st.reference_value.Assign(0xA5);
-            st.write_mask.Assign(0xFF);
-            st.action_depth_pass.Assign(FramebufferRegs::StencilAction::Replace);
-        });
+        // Depths in steps of 1/4: the depth bytes are sampled as color, so even the software
+        // rasterizer's 1 LSB float noise on other flat depths would show.
+        DrawBlocks(
+            env, backend, target, 10,
+            [](Pica::RegsInternal& regs) {
+                DepthTest(regs, CompareFunc::Always);
+                auto& st = regs.framebuffer.output_merger.stencil_test;
+                st.enable.Assign(1);
+                st.func.Assign(CompareFunc::Always);
+                st.reference_value.Assign(0xA5);
+                st.write_mask.Assign(0xFF);
+                st.action_depth_pass.Assign(FramebufferRegs::StencilAction::Replace);
+            },
+            4);
         DrawWithDefaultState(env, backend, fb, FullScreenQuad({1.f, 1.f, 1.f, 1.f}),
                              [&](Pica::RegsInternal& regs) {
                                  SetupTexture0(regs, target.depth_addr, target.width,

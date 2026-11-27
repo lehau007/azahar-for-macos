@@ -19,6 +19,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <string>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
@@ -162,6 +163,42 @@ Common::Vec4<u8> SampleNearest(const TexImage& tex, float u, float v) {
     const s32 s = static_cast<s32>(std::floor(u * w));
     const s32 t = static_cast<s32>(std::floor(v * h));
     return tex.At(ClampToEdge(s, w), ClampToEdge(t, h));
+}
+
+/// Nearest sampling at PICA coordinates (s, t) with the wrap modes of the software rasterizer, but
+/// flooring negative coordinates like a GPU. t selects the row h - 1 - wrap(floor(t * h)).
+Common::Vec4<u8> SampleWrapped(const TexImage& tex, float s, float t, TexConfig::WrapMode mode,
+                               u32 border) {
+    const s32 w = static_cast<s32>(tex.image.width);
+    const s32 h = static_cast<s32>(tex.image.height);
+    const s32 si = static_cast<s32>(std::floor(s * w));
+    const s32 ti = static_cast<s32>(std::floor(t * h));
+    const auto outside = [mode](s32 v, s32 size) {
+        if (mode == TexConfig::ClampToBorder) {
+            return v < 0 || v >= size;
+        }
+        return mode == TexConfig::ClampToBorder2 && v >= size;
+    };
+    if (outside(si, w) || outside(ti, h)) {
+        return {static_cast<u8>(border), static_cast<u8>(border >> 8),
+                static_cast<u8>(border >> 16), static_cast<u8>(border >> 24)};
+    }
+    const auto repeat = [](s32 v, s32 size) { return ((v % size) + size) % size; };
+    const auto apply = [&](s32 v, s32 size) {
+        switch (mode) {
+        case TexConfig::ClampToEdge:
+            return ClampToEdge(v, size);
+        case TexConfig::ClampToEdge2:
+            return v < 0 ? repeat(v, size) : ClampToEdge(v, size);
+        case TexConfig::MirroredRepeat: {
+            const s32 c = repeat(v, 2 * size);
+            return c >= size ? 2 * size - 1 - c : c;
+        }
+        default:
+            return repeat(v, size);
+        }
+    };
+    return tex.At(apply(si, w), h - 1 - apply(ti, h));
 }
 
 /// Standard GPU bilinear filtering (texel centers at +0.5), clamp to edge.
@@ -337,16 +374,40 @@ TEST_CASE("Wrap modes and border color", "[metal][t5][t5tex]") {
     const FramebufferSetup fb{};
     TexUnit unit{TEX_ADDR[0], 16, 16, TextureFormat::RGBA8, wrap, wrap};
     unit.border = 0xC0408020;
-    // s, t in [-1, 2]: texel coordinates never land exactly on a texel edge at pixel centers.
-    const auto scenario = [&](EmuEnv& env, Backend& backend) {
-        DrawWithDefaultState(env, backend, fb, TexRect(fb, 0, 0, 64, 64, {-1.f, -1.f}, {2.f, 2.f}),
-                             [&](Pica::RegsInternal& regs) {
-                                 SetupUnit(regs, 0, unit);
-                                 ShowTexture(regs, 0);
-                             });
-    };
-    CheckFramebufferScenario(fmt::format("{}_{}", CurrentTestName(), static_cast<u32>(wrap)), fb,
-                             scenario, EXACT, nullptr, 43);
+    // The software rasterizer converts texel coordinates with a truncating cast, so negative
+    // coordinates round toward zero there while GPUs (and the other hardware backends) floor.
+    // Non-negative range: against the software rasterizer. Negative range: against a floor model,
+    // which the non-negative run validates against software.
+    // Texel coordinates never land exactly on a texel edge at pixel centers.
+    for (const float st0 : {0.f, -1.f}) {
+        const float st1 = st0 + 3.f;
+        INFO("s, t in [" << st0 << ", " << st1 << "]");
+        const auto scenario = [&](EmuEnv& env, Backend& backend) {
+            DrawWithDefaultState(env, backend, fb,
+                                 TexRect(fb, 0, 0, 64, 64, {st0, st0}, {st1, st1}),
+                                 [&](Pica::RegsInternal& regs) {
+                                     SetupUnit(regs, 0, unit);
+                                     ShowTexture(regs, 0);
+                                 });
+        };
+        const auto oracle = RunSoftware(fb, unit.addr, TextureBytes(16, 16, unit.format), scenario,
+                                        43);
+        const TexImage tex = DecodeTexture(oracle.texture, 16, 16, unit.format);
+        const Image expected =
+            ExpectedTexRect(oracle.before, 0, 0, 64, 64, [&](float u, float v) {
+                return SampleWrapped(tex, st0 + 3.f * u, st0 + 3.f * (1.f - v), wrap, unit.border);
+            });
+        const std::string name =
+            fmt::format("{}_{}_{}", CurrentTestName(), static_cast<u32>(wrap), st0 < 0 ? 1 : 0);
+        if (st0 >= 0.f) {
+            CheckAgainstModel(name + "_model", expected, oracle.after, EXACT);
+        }
+        if (OracleOnly()) {
+            DumpImages(name, expected, oracle.after);
+            continue;
+        }
+        CheckAgainstModel(name, expected, RunMetal(fb, scenario, 43), EXACT);
+    }
 }
 
 TEST_CASE("Texture units 1 and 2, including texture2_use_coord1", "[metal][t5][t5tex]") {
@@ -516,8 +577,9 @@ TEST_CASE("Mipmap level selection", "[metal][t5][t5tex]") {
     const TexImage level =
         DecodeTexture(std::span<const u8>{oracle.texture}.subspan(offset), level_size, level_size,
                       unit.format);
+    // TexRect rows [0, target) are NDC y from -1 up: the last `target` rows of the decoded image.
     const Image expected =
-        ExpectedTexRect(oracle.before, 0, 0, target, target,
+        ExpectedTexRect(oracle.before, 0, fb.height - target, target, fb.height,
                         [&](float u, float v) { return SampleNearest(level, u, v); });
     if (OracleOnly()) {
         DumpImages(fmt::format("{}_{}", CurrentTestName(), target), expected, expected);
@@ -637,10 +699,9 @@ TEST_CASE("Random TEV configurations", "[metal][t5][t5tex]") {
             });
         }
     };
-    // The software rasterizer computes combiners in 8-bit integer math, the GPU in float; with
-    // scales up to 4x and six chained stages small rounding differences can be amplified.
-    CheckFramebufferScenario(fmt::format("{}_{}", CurrentTestName(), batch), fb, scenario,
-                             {4, 0.01}, nullptr, 49 + batch);
+    // The combiners work on 8-bit integers (the Metal shaders do as well): exact match.
+    CheckFramebufferScenario(fmt::format("{}_{}", CurrentTestName(), batch), fb, scenario, EXACT,
+                             nullptr, 49 + batch);
 }
 
 TEST_CASE("TEV operations one by one", "[metal][t5][t5tex]") {
@@ -653,7 +714,11 @@ TEST_CASE("TEV operations one by one", "[metal][t5][t5tex]") {
     const TexUnit tex1{TEX_ADDR[1], 64, 64, TextureFormat::RGBA8};
     const auto scenario = [&](EmuEnv& env, Backend& backend) {
         DrawWithDefaultState(
-            env, backend, fb, TexRect(fb, 0, 0, 64, 64, {0.f, 0.f}, {1.f, 1.f}, {0.3f, 0.6f, 0.9f, 0.5f}),
+            // Primary color components are exact 8-bit values (x.5 rounds either way in the
+            // software rasterizer, and the stage scales amplify it).
+            env, backend, fb,
+            TexRect(fb, 0, 0, 64, 64, {0.f, 0.f}, {1.f, 1.f},
+                    {77 / 255.f, 153 / 255.f, 230 / 255.f, 128 / 255.f}),
             [&](Pica::RegsInternal& regs) {
                 SetupUnit(regs, 0, tex0);
                 SetupUnit(regs, 1, tex1);
@@ -677,5 +742,5 @@ TEST_CASE("TEV operations one by one", "[metal][t5][t5tex]") {
     };
     CheckFramebufferScenario(
         fmt::format("{}_{}_{}", CurrentTestName(), static_cast<u32>(op), scale), fb, scenario,
-        {2, 0.}, nullptr, 60);
+        EXACT, nullptr, 60);
 }
