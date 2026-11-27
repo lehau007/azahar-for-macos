@@ -43,34 +43,6 @@ bool HasStencil(MTL::PixelFormat format) {
            format == MTL::PixelFormatX32_Stencil8 || format == MTL::PixelFormatStencil8;
 }
 
-/// Metal samples the packed 5/6-bit host formats as c / (2^n - 1) while the PICA expands them by
-/// bit replication: tells the shader to do the latter. Only for point sampling, filtered texels
-/// cannot be mapped back (they stay within one LSB).
-Pica::Shader::UserConfig::TexelExpansion GetTexelExpansion(
-    const MTL::Texture* texture, const Pica::TexturingRegs::TextureConfig& config) {
-    using Expansion = Pica::Shader::UserConfig::TexelExpansion;
-    using TextureFilter = Pica::TexturingRegs::TextureConfig::TextureFilter;
-    // Same override as RasterizerCache::GetSampler.
-    const auto sampling = Settings::values.texture_sampling.GetValue();
-    const bool point_sampled =
-        sampling == Settings::TextureSampling::NearestNeighbor ||
-        (sampling != Settings::TextureSampling::Linear &&
-         config.mag_filter == TextureFilter::Nearest &&
-         config.min_filter == TextureFilter::Nearest &&
-         (config.mip_filter == TextureFilter::Nearest || config.lod.max_level == 0));
-    if (!point_sampled) {
-        return Expansion::None;
-    }
-    switch (texture->pixelFormat()) {
-    case MTL::PixelFormatB5G6R5Unorm:
-        return Expansion::RGB565;
-    case MTL::PixelFormatA1BGR5Unorm:
-        return Expansion::RGB5A1;
-    default:
-        return Expansion::None;
-    }
-}
-
 /// Creates a texture buffer view over a whole stream buffer (like Vulkan's buffer views).
 Ref<MTL::Texture> MakeTextureBufferView(StreamBuffer& buffer, MTL::PixelFormat format, u32 bpp) {
     const NS::UInteger width = buffer.Size() / bpp;
@@ -801,6 +773,38 @@ void RasterizerMetal::MakeSoftwareVertexLayout() {
 // ---------------------------------------------------------------------------------------------
 // Feature hooks: textures (Agent E), shadow / LUTs (Agent F)
 // ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// Metal samples the packed 5/6-bit host formats as c / (2^n - 1) while the PICA expands them by
+/// bit replication: tells the shader to do the latter. Only for point sampling, filtered texels
+/// cannot be mapped back (they stay within one LSB).
+Pica::Shader::UserConfig::TexelExpansion GetTexelExpansion(
+    const MTL::Texture* texture, const Pica::TexturingRegs::TextureConfig& config) {
+    using Expansion = Pica::Shader::UserConfig::TexelExpansion;
+    using TextureFilter = Pica::TexturingRegs::TextureConfig::TextureFilter;
+    // Same override as RasterizerCache::GetSampler.
+    const auto sampling = Settings::values.texture_sampling.GetValue();
+    const bool point_sampled =
+        sampling == Settings::TextureSampling::NearestNeighbor ||
+        (sampling != Settings::TextureSampling::Linear &&
+         config.mag_filter == TextureFilter::Nearest &&
+         config.min_filter == TextureFilter::Nearest &&
+         (config.mip_filter == TextureFilter::Nearest || config.lod.max_level == 0));
+    if (!point_sampled) {
+        return Expansion::None;
+    }
+    switch (texture->pixelFormat()) {
+    case MTL::PixelFormatB5G6R5Unorm:
+        return Expansion::RGB565;
+    case MTL::PixelFormatA1BGR5Unorm:
+        return Expansion::RGB5A1;
+    default:
+        return Expansion::None;
+    }
+}
+
+} // Anonymous namespace
 
 void RasterizerMetal::SyncTextureUnits(const Framebuffer& framebuffer) {
     using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;

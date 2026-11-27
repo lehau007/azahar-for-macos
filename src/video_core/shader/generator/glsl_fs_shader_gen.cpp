@@ -444,6 +444,51 @@ void FragmentModule::AppendAlphaCombiner(Pica::TexturingRegs::TevStageConfig::Op
     out += fmt::format("clamp({}, 0.0, 1.0)", get_combiner());
 }
 
+void FragmentModule::AppendMetalCombiner(Pica::TexturingRegs::TevStageConfig::Operation operation,
+                                         std::string_view inputs, std::string_view int_type,
+                                         std::string_view float_type) {
+    using Operation = Pica::TexturingRegs::TevStageConfig::Operation;
+    // The PICA combiners work on 8-bit integers and truncate divisions (see
+    // SwRenderer::ColorCombine); float math rounds and the stage scales amplify the difference.
+    const auto input = [&](u32 i) {
+        return fmt::format("{}(round({}_{} * 255.0))", int_type, inputs, i);
+    };
+    const std::string a = input(1);
+    const std::string b = input(2);
+    const std::string c = input(3);
+    const std::string result = [&]() -> std::string {
+        switch (operation) {
+        case Operation::Replace:
+            return a;
+        case Operation::Modulate:
+            return fmt::format("{} * {} / 255", a, b);
+        case Operation::Add:
+            return fmt::format("{} + {}", a, b);
+        case Operation::AddSigned:
+            return fmt::format("{} + {} - 128", a, b);
+        case Operation::Lerp:
+            return fmt::format("({0} * {2} + {1} * (255 - {2})) / 255", a, b, c);
+        case Operation::Subtract:
+            return fmt::format("{} - {}", a, b);
+        case Operation::MultiplyThenAdd:
+            return fmt::format("({} * {} + 255 * {}) / 255", a, b, c);
+        case Operation::AddThenMultiply:
+            return fmt::format("min({} + {}, {}(255)) * {} / 255", a, b, int_type, c);
+        case Operation::Dot3_RGB:
+        case Operation::Dot3_RGBA:
+            if (int_type == "ivec3") {
+                return fmt::format("ivec3(tev_dot3({}, {}))", a, b);
+            }
+            [[fallthrough]];
+        default:
+            LOG_CRITICAL(Render, "Unknown combiner operation: {}", operation);
+            return fmt::format("{}(0)", int_type);
+        }
+    }();
+    out += fmt::format("{0}(clamp({1}, {2}(0), {2}(255))) * (1.0 / 255.0)", float_type, result,
+                       int_type);
+}
+
 void FragmentModule::WriteAlphaTestCondition(FramebufferRegs::CompareFunc func) {
     const auto get_cond = [func]() -> std::string {
         using CompareFunc = Pica::FramebufferRegs::CompareFunc;
@@ -482,9 +527,15 @@ void FragmentModule::WriteTevStage(u32 index) {
         AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
 
         // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
-        out += fmt::format(";\nvec3 color_output_{} = byteround(", index);
-        AppendColorCombiner(stage.color_op);
-        out += ");\n";
+        if (profile.is_metal) {
+            out += fmt::format(";\nvec3 color_output_{} = ", index);
+            AppendMetalCombiner(stage.color_op, "color_results", "ivec3", "vec3");
+            out += ";\n";
+        } else {
+            out += fmt::format(";\nvec3 color_output_{} = byteround(", index);
+            AppendColorCombiner(stage.color_op);
+            out += ");\n";
+        }
 
         if (stage.color_op == Pica::TexturingRegs::TevStageConfig::Operation::Dot3_RGBA) {
             // result of Dot3_RGBA operation is also placed to the alpha component
@@ -497,9 +548,15 @@ void FragmentModule::WriteTevStage(u32 index) {
             out += ";\nalpha_results_3 = ";
             AppendAlphaModifier(stage.alpha_modifier3, stage.alpha_source3, index);
 
-            out += fmt::format(";\nfloat alpha_output_{} = byteround(", index);
-            AppendAlphaCombiner(stage.alpha_op);
-            out += ");\n";
+            if (profile.is_metal) {
+                out += fmt::format(";\nfloat alpha_output_{} = ", index);
+                AppendMetalCombiner(stage.alpha_op, "alpha_results", "int", "float");
+                out += ";\n";
+            } else {
+                out += fmt::format(";\nfloat alpha_output_{} = byteround(", index);
+                AppendAlphaCombiner(stage.alpha_op);
+                out += ");\n";
+            }
         }
 
         out += fmt::format("combiner_output = vec4("
@@ -1646,6 +1703,16 @@ uvec2 DecodeShadow(uint pixel) {
     return uvec2(pixel >> 8, pixel & 0xFFu);
 }
 )";
+
+    if (profile.is_metal) {
+        // Dot product of the Dot3 combiner operations.
+        out += R"(
+int tev_dot3(ivec3 a, ivec3 b) {
+    ivec3 d = ((a * 2 - 255) * (b * 2 - 255) + 128) / 256;
+    return d.x + d.y + d.z;
+}
+)";
+    }
 
     if (profile.is_metal && user.texel_expansion != 0) {
         // Metal samples packed 5/6-bit channels as c / 31 or c / 63, the PICA expands them to

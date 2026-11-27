@@ -90,6 +90,11 @@ private:
     void DefineProcTexSampler();
     void DefineTexUnitSampler(u32 i);
 
+    /// Metal: TEV combiner with the integer math of the PICA over `inputs`_1..3.
+    void AppendMetalCombiner(Pica::TexturingRegs::TevStageConfig::Operation operation,
+                             std::string_view inputs, std::string_view int_type,
+                             std::string_view float_type);
+
     /// Metal: writes the border color / wrap mode emulation of a texture unit and returns the
     /// name of the coordinate its 2D lookup has to use.
     std::string WriteMetalTexCoordWrap(u32 texture_unit, const std::string& coord);
