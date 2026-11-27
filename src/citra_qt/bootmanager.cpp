@@ -720,6 +720,12 @@ bool GRenderWindow::InitRenderTarget() {
         InitializeVulkan();
         break;
 #endif
+#ifdef ENABLE_METAL
+    case Settings::GraphicsAPI::Metal:
+        // Same native widget as Vulkan: on macOS its surface is a CAMetalLayer.
+        InitializeVulkan();
+        break;
+#endif
     default:
         LOG_CRITICAL(Frontend,
                      "Unknown or unsupported graphics API {}, falling back to available default",
