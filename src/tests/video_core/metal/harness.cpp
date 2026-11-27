@@ -393,7 +393,10 @@ void SetupDefaultState(Pica::RegsInternal& regs, const FramebufferSetup& fb) {
     framebuffer.depth_buffer_address.Assign(fb.depth_addr / 8);
     framebuffer.width.Assign(fb.width);
     framebuffer.height.Assign(fb.height - 1);
-    framebuffer.flip.Assign(0);
+    // Not flipped (IsFlipped() is !flip). The software rasterizer ignores this bit while the
+    // hardware backends mirror the image when it is clear, so the oracle is only valid with 1.
+    // The mirrored mode has its own test ("Vertically flipped framebuffer").
+    framebuffer.flip.Assign(1);
 
     // Rasterizer
     auto& rasterizer = regs.rasterizer;

@@ -40,6 +40,9 @@ constexpr Tolerance INTERPOLATED{2, 0.};
 /// Non-pixel-aligned edges: up to 1.5% of the pixels may differ (one 64-pixel edge row on a
 /// 64x64 target is 1.6%, a typical triangle edge touches far fewer than half its pixels).
 constexpr Tolerance EDGES{2, 0.015};
+/// 0.5 itself must not be used for flat colors compared exactly: 0.5 * 255 = 127.5 and the software
+/// rasterizer rounds it up or down depending on float noise in its interpolation.
+constexpr float HALF = 128.f / 255.f;
 
 struct Pass {
     std::vector<Pica::OutputVertex> vertices;
@@ -88,11 +91,11 @@ Tolerance ColorTolerance(ColorFormat format, double fraction = 0.) {
     }
 }
 
-/// Depth tolerance in LSBs of the depth format. The host GPU interpolates depth in float and
-/// stores it as Depth32Float; after conversion back to the PICA format results may differ by a
-/// couple of LSBs from the software rasterizer's fixed-point interpolation.
+/// Depth tolerance in LSBs of the depth format. The software rasterizer interpolates depth with
+/// barycentric weights that include its fill-rule bias (-1), which moves a sloped D24 value by up
+/// to about 31 LSB (measured; 3e-6 of the range) from the exact value a GPU computes.
 Tolerance DepthTolerance(DepthFormat format) {
-    return format == DepthFormat::D16 ? Tolerance{1, 0.} : Tolerance{4, 0.};
+    return format == DepthFormat::D16 ? Tolerance{1, 0.} : Tolerance{48, 0.};
 }
 
 const char* Name(ColorFormat format) {
@@ -140,7 +143,7 @@ TEST_CASE("Flat rectangle matches exactly", "[metal][t5][t5core]") {
     REQUIRE_METAL_DEVICE();
     const FramebufferSetup fb{};
     CheckFramebufferScenario(CurrentTestName(), fb,
-                             Passes(fb, {{PixelRect(fb, 8, 4, 40, 60, {1.f, 0.5f, 0.f, 1.f})}}),
+                             Passes(fb, {{PixelRect(fb, 8, 4, 40, 60, {1.f, HALF, 0.f, 1.f})}}),
                              EXACT);
 }
 
@@ -151,8 +154,12 @@ TEST_CASE("Interpolated colors in every color format", "[metal][t5][t5core]") {
     INFO(Name(format));
     FramebufferSetup fb{};
     fb.color_format = format;
+    // RGB5A1: where the interpolated alpha is exactly 0.5 the 1-bit alpha depends on the software
+    // rasterizer's rounding noise (a line of pixels, 0.8% here).
+    const double fraction = format == ColorFormat::RGB5A1 ? 0.01 : 0.;
     CheckFramebufferScenario(fmt::format("{}_{}", CurrentTestName(), Name(format)), fb,
-                             Passes(fb, {{GradientQuad(RAINBOW)}}), ColorTolerance(format));
+                             Passes(fb, {{GradientQuad(RAINBOW)}}),
+                             ColorTolerance(format, fraction));
 }
 
 TEST_CASE("Non-square and screen sized framebuffers", "[metal][t5][t5core]") {
@@ -368,6 +375,60 @@ TEST_CASE("Depth range and near plane", "[metal][t5][t5core]") {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Vertically flipped framebuffer
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("Vertically flipped framebuffer", "[metal][t5][t5core]") {
+    REQUIRE_METAL_DEVICE();
+    // With flip = 0 the hardware backends mirror the image, the scissor box and keep the same
+    // triangles when culling. The software rasterizer ignores the bit, so it renders the mirrored
+    // scene explicitly: negated y, mirrored scissor box and the opposite cull direction.
+    using CullMode = RasterizerRegs::CullMode;
+    const CullMode cull =
+        GENERATE(CullMode::KeepAll, CullMode::KeepClockWise, CullMode::KeepCounterClockWise);
+    const bool scissor = GENERATE(false, true);
+    INFO("cull " << static_cast<u32>(cull) << " scissor " << scissor);
+    const FramebufferSetup fb{};
+    auto vertices = PixelRect(fb, 4, 6, 28, 18, {1.f, 0.f, 0.f, 1.f});
+    auto reversed = PixelRect(fb, 36, 30, 60, 56, {0.f, 1.f, 0.f, 1.f});
+    for (std::size_t i = 0; i + 2 < reversed.size(); i += 3) {
+        std::swap(reversed[i + 1], reversed[i + 2]);
+    }
+    vertices.insert(vertices.end(), reversed.begin(), reversed.end());
+
+    const auto scenario = [&](EmuEnv& env, Backend& backend) {
+        const bool hardware = backend.IsMetal();
+        auto drawn = vertices;
+        if (!hardware) {
+            for (auto& v : drawn) {
+                v.pos.y = Pica::f24::FromFloat32(-v.pos.y.ToFloat32());
+            }
+        }
+        DrawWithDefaultState(env, backend, fb, drawn, [&](Pica::RegsInternal& regs) {
+            regs.framebuffer.framebuffer.flip.Assign(hardware ? 0 : 1);
+            CullMode mode = cull;
+            if (!hardware && cull != CullMode::KeepAll) {
+                mode = cull == CullMode::KeepClockWise ? CullMode::KeepCounterClockWise
+                                                       : CullMode::KeepClockWise;
+            }
+            regs.rasterizer.cull_mode.Assign(mode);
+            if (scissor) {
+                constexpr u32 y1 = 8;
+                constexpr u32 y2 = 39;
+                regs.rasterizer.scissor_test.mode.Assign(RasterizerRegs::ScissorMode::Include);
+                regs.rasterizer.scissor_test.x1.Assign(10);
+                regs.rasterizer.scissor_test.x2.Assign(50);
+                regs.rasterizer.scissor_test.y1.Assign(hardware ? y1 : fb.height - 1 - y2);
+                regs.rasterizer.scissor_test.y2.Assign(hardware ? y2 : fb.height - 1 - y1);
+            }
+        });
+    };
+    CheckFramebufferScenario(
+        fmt::format("{}_{}_{}", CurrentTestName(), static_cast<u32>(cull), scissor), fb, scenario,
+        EXACT);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Stencil
 // ---------------------------------------------------------------------------------------------
 
@@ -507,7 +568,7 @@ TEST_CASE("Alpha test", "[metal][t5][t5core]") {
     std::vector<Pica::OutputVertex> vertices;
     const std::array<float, 4> alphas{0.25f, 128.f / 255.f, 0.75f, 1.f};
     for (u32 i = 0; i < 4; ++i) {
-        const auto band = PixelRect(fb, 0, i * 8, 64, i * 8 + 8, {1.f, 0.5f, 0.f, alphas[i]});
+        const auto band = PixelRect(fb, 0, i * 8, 64, i * 8 + 8, {1.f, HALF, 0.f, alphas[i]});
         vertices.insert(vertices.end(), band.begin(), band.end());
     }
     // Upper half: alpha ramps from 0 to 1 across x.
@@ -614,7 +675,7 @@ TEST_CASE("Color write masks", "[metal][t5][t5core]") {
         om.alpha_enable.Assign((mask >> 3) & 1);
     };
     CheckFramebufferScenario(fmt::format("{}_{}_{}", CurrentTestName(), mask, Name(format)), fb,
-                             Passes(fb, {{PixelRect(fb, 4, 4, 60, 60, {0.25f, 0.5f, 0.75f, 1.f}),
+                             Passes(fb, {{PixelRect(fb, 4, 4, 60, 60, {0.25f, HALF, 0.75f, 1.f}),
                                           tweak}}),
                              EXACT);
 }
