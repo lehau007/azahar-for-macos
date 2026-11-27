@@ -38,6 +38,10 @@ private:
     /// Writes the code to emulate logic ops in the fragment shader
     void WriteLogicOp();
 
+    /// Metal: logic ops on integer channels (destination read with framebuffer fetch) and exact
+    /// quantization to the color buffer format, matching the PICA output merger bit for bit.
+    void WriteMetalOutputMerger();
+
     /// Writes the code to emulate PICA min/max blending factors
     void WriteBlending();
 
@@ -90,6 +94,7 @@ private:
     bool use_blend_fallback{};
     bool use_fragment_shader_interlock{};
     bool use_fragment_shader_barycentric{};
+    bool use_framebuffer_fetch{}; ///< Metal: `fb_color` subpass input ([[color(0)]])
 };
 
 /**

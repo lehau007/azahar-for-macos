@@ -6,6 +6,25 @@
 
 namespace Pica::Shader::Generator::GLSL {
 
+namespace {
+/// True for the logic ops whose result depends on the destination color (Metal emulates them
+/// with framebuffer fetch).
+bool LogicOpReadsDest(FramebufferRegs::LogicOp op) {
+    using LogicOp = FramebufferRegs::LogicOp;
+    switch (op) {
+    case LogicOp::Clear:
+    case LogicOp::Copy:
+    case LogicOp::Set:
+    case LogicOp::CopyInverted:
+    case LogicOp::NoOp:
+        return false;
+    default:
+        return true;
+    }
+}
+} // Anonymous namespace
+
+
 using ProcTexClamp = TexturingRegs::ProcTexClamp;
 using ProcTexShift = TexturingRegs::ProcTexShift;
 using ProcTexCombiner = TexturingRegs::ProcTexCombiner;
@@ -105,6 +124,10 @@ FragmentModule::FragmentModule(const FSConfig& config_, const UserConfig& user_,
                                const Profile& profile_)
     : config{config_}, user{user_}, profile{profile_} {
     config.ApplyProfile(profile_);
+    if (profile.is_metal && !config.framebuffer.alphablend_enable &&
+        !config.framebuffer.shadow_rendering && LogicOpReadsDest(config.framebuffer.logic_op)) {
+        use_framebuffer_fetch = true;
+    }
     out.reserve(RESERVE_SIZE);
     DefineExtensions();
     DefineInterface();
@@ -870,6 +893,11 @@ do {
 }
 
 void FragmentModule::WriteLogicOp() {
+    if (profile.is_metal && !config.framebuffer.alphablend_enable &&
+        !config.framebuffer.shadow_rendering) {
+        WriteMetalOutputMerger();
+        return;
+    }
     const auto logic_op = config.framebuffer.logic_op.Value();
     switch (logic_op) {
     case FramebufferRegs::LogicOp::Clear:
@@ -897,6 +925,103 @@ void FragmentModule::WriteLogicOp() {
         LOG_CRITICAL(HW_GPU, "Unhandled logic_op {:x}", logic_op);
         UNIMPLEMENTED();
     }
+}
+
+void FragmentModule::WriteMetalOutputMerger() {
+    using LogicOp = FramebufferRegs::LogicOp;
+    const LogicOp logic_op = config.framebuffer.logic_op.Value();
+    if (logic_op == LogicOp::NoOp) {
+        // Implemented with a zero color write mask (depth/stencil are still written).
+        return;
+    }
+
+    // Bits per channel of the color buffer. The PICA output merger works on 8-bit channels:
+    // the destination is expanded by bit replication and the result truncated to the format.
+    const std::array<u32, 4> bits = [&]() -> std::array<u32, 4> {
+        switch (config.framebuffer.color_format.Value()) {
+        case FramebufferRegs::ColorFormat::RGB5A1:
+            return {5, 5, 5, 1};
+        case FramebufferRegs::ColorFormat::RGB565:
+            return {5, 6, 5, 8};
+        case FramebufferRegs::ColorFormat::RGBA4:
+            return {4, 4, 4, 4};
+        default:
+            return {8, 8, 8, 8};
+        }
+    }();
+    const bool packed = bits != std::array<u32, 4>{8, 8, 8, 8};
+    const bool reads_dest = LogicOpReadsDest(logic_op);
+    if (logic_op == LogicOp::Copy && !packed) {
+        return;
+    }
+
+    const auto max_values = fmt::format("vec4({}.0, {}.0, {}.0, {}.0)", (1u << bits[0]) - 1,
+                                        (1u << bits[1]) - 1, (1u << bits[2]) - 1,
+                                        (1u << bits[3]) - 1);
+    out += "{\n";
+    out += "uvec4 src_bits = uvec4(round(clamp(color, 0.0, 1.0) * 255.0));\n";
+    if (reads_dest) {
+        out += fmt::format("uvec4 dst_raw = uvec4(round(subpassLoad(fb_color) * {}));\n",
+                           max_values);
+        constexpr std::array<char, 4> components{'x', 'y', 'z', 'w'};
+        std::array<std::string, 4> expand;
+        for (std::size_t i = 0; i < 4; ++i) {
+            const char c = components[i];
+            if (bits[i] == 8) {
+                expand[i] = fmt::format("dst_raw.{}", c);
+            } else if (bits[i] == 1) {
+                expand[i] = fmt::format("dst_raw.{} * 255u", c);
+            } else {
+                expand[i] = fmt::format("(dst_raw.{0} << {1}u) | (dst_raw.{0} >> {2}u)", c,
+                                        8 - bits[i], 2 * bits[i] - 8);
+            }
+        }
+        out += fmt::format("uvec4 dst_bits = uvec4({}, {}, {}, {});\n", expand[0], expand[1],
+                           expand[2], expand[3]);
+    }
+    const std::string_view op = [&]() -> std::string_view {
+        switch (logic_op) {
+        case LogicOp::Clear:
+            return "uvec4(0u)";
+        case LogicOp::And:
+            return "src_bits & dst_bits";
+        case LogicOp::AndReverse:
+            return "src_bits & ~dst_bits";
+        case LogicOp::Copy:
+            return "src_bits";
+        case LogicOp::Set:
+            return "uvec4(255u)";
+        case LogicOp::CopyInverted:
+            return "~src_bits";
+        case LogicOp::Invert:
+            return "~dst_bits";
+        case LogicOp::Nand:
+            return "~(src_bits & dst_bits)";
+        case LogicOp::Or:
+            return "src_bits | dst_bits";
+        case LogicOp::Nor:
+            return "~(src_bits | dst_bits)";
+        case LogicOp::Xor:
+            return "src_bits ^ dst_bits";
+        case LogicOp::Equiv:
+            return "~(src_bits ^ dst_bits)";
+        case LogicOp::AndInverted:
+            return "~src_bits & dst_bits";
+        case LogicOp::OrReverse:
+            return "src_bits | ~dst_bits";
+        case LogicOp::OrInverted:
+            return "~src_bits | dst_bits";
+        default:
+            LOG_CRITICAL(HW_GPU, "Unhandled logic_op {:x}", logic_op);
+            return "src_bits";
+        }
+    }();
+    out += fmt::format("uvec4 res_bits = ({}) & uvec4(0xFFu);\n", op);
+    // Truncate to the format and output an exact unorm value (q / (2^n - 1)), which the
+    // fixed-function float -> unorm conversion maps back to q.
+    out += fmt::format("color = vec4(res_bits >> uvec4({}u, {}u, {}u, {}u)) / {};\n", 8 - bits[0],
+                       8 - bits[1], 8 - bits[2], 8 - bits[3], max_values);
+    out += "}\n";
 }
 
 void FragmentModule::WriteBlending() {
@@ -1252,7 +1377,11 @@ void FragmentModule::DefineExtensions() {
     }
     if (config.framebuffer.requested_rgb_blend.RequiresMinMaxEmulation() ||
         config.framebuffer.requested_alpha_blend.RequiresMinMaxEmulation()) [[unlikely]] {
-        if (profile.has_gl_ext_framebuffer_fetch) {
+        if (profile.is_metal) {
+            // Programmable blending: SPIRV-Cross turns subpass inputs into [[color(0)]].
+            out += "#define destFactor subpassLoad(fb_color)\n";
+            use_framebuffer_fetch = true;
+        } else if (profile.has_gl_ext_framebuffer_fetch) {
             out += "#extension GL_EXT_shader_framebuffer_fetch : enable\n";
             out += "#define destFactor color\n";
         } else if (profile.has_gl_arm_framebuffer_fetch) {
@@ -1323,6 +1452,11 @@ void FragmentModule::DefineBindingsVK() {
 
     if (use_blend_fallback) {
         out += "layout(set = 1, binding = 3) uniform sampler2D tex_color;\n";
+    }
+    if (use_framebuffer_fetch) {
+        // Metal only: read as the current color attachment value ([[color(0)]]).
+        out += "layout(input_attachment_index = 0, set = 3, binding = 0) uniform subpassInput "
+               "fb_color;\n";
     }
 
     // Utility textures

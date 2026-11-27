@@ -177,9 +177,26 @@ ShaderCompileResult CompileFragmentShader(const Instance& instance,
     const bool proctex_mip_linear =
         config.proctex.enable && (config.proctex.lut_filter == ProcTexFilter::LinearMipmapLinear ||
                                   config.proctex.lut_filter == ProcTexFilter::NearestMipmapLinear);
+    //  - the Metal output merger emulation (logic ops reading the destination through framebuffer
+    //    fetch, exact quantization to packed 16-bit color formats) exists only in the GLSL
+    //    generator (FragmentModule::WriteMetalOutputMerger).
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+    using ColorFormat = Pica::FramebufferRegs::ColorFormat;
+    const LogicOp logic_op = config.framebuffer.requested_logic_op;
+    const ColorFormat color_format = config.framebuffer.color_format.Value();
+    const bool logic_op_reads_dest = logic_op != LogicOp::Clear && logic_op != LogicOp::Copy &&
+                                     logic_op != LogicOp::Set && logic_op != LogicOp::CopyInverted &&
+                                     logic_op != LogicOp::NoOp;
+    const bool packed_color = color_format == ColorFormat::RGB5A1 ||
+                              color_format == ColorFormat::RGB565 ||
+                              color_format == ColorFormat::RGBA4;
+    const bool metal_output_merger = !config.framebuffer.alphablend_enable &&
+                                     !config.framebuffer.shadow_rendering &&
+                                     logic_op != LogicOp::NoOp &&
+                                     (logic_op_reads_dest || packed_color);
     const bool use_spirv = profile.vk_use_spirv_generator &&
                            !config.UsesSpirvIncompatibleConfig() && !user.use_custom_normal &&
-                           !proctex_mip_linear;
+                           !proctex_mip_linear && !metal_output_merger;
     if (use_spirv) {
         const std::vector<u32> spirv = Generator::SPIRV::GenerateFragmentShader(config, profile);
         return CompileSpirv(instance, spirv, ShaderStage::Fragment);
@@ -485,6 +502,7 @@ Ref<MTL::RenderPipelineState> PipelineCache::BuildRenderPipeline(const Shader& v
     Ref<MTL::RenderPipelineState> pipeline =
         Adopt(instance.GetDevice()->newRenderPipelineState(desc.get(), &error));
     if (!pipeline) {
+        fprintf(stderr, "DBG pipeline error: %s\n", NSErrorText(error).c_str());
         LOG_ERROR(Render, "Failed to create render pipeline (VS {:016X}, FS {:016X}): {}", vs.id,
                   fs.id, NSErrorText(error));
     }

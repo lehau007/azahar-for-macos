@@ -297,6 +297,9 @@ std::string SpirvToMsl(std::span<const u32> spirv, ShaderStage stage, std::strin
         // Row alignment (bytes) of the linear r32ui texture backing emulated image atomics.
         // 256 is a multiple of minimumLinearTextureAlignmentForPixelFormat on every Mac GPU.
         options.r32ui_linear_texture_alignment = 256;
+        // Subpass inputs (fb_color, Metal-only logic op / min-max blend emulation in the GLSL
+        // generator) become programmable blending inputs: [[color(input_attachment_index)]].
+        options.use_framebuffer_fetch_subpasses = true;
         compiler.set_msl_options(options);
 
         spirv_cross::CompilerGLSL::Options common = compiler.get_common_options();
