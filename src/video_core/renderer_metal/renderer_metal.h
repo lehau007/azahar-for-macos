@@ -148,7 +148,10 @@ private:
 
     /// Renders and reads back a pending screenshot request.
     void RenderScreenshot();
-    void RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout);
+    /// Renders the layout into a presentation frame of the window on the current command
+    /// buffer. Returns null when the window has nothing to present to.
+    [[nodiscard]] PresentWindow::Frame* RenderToWindow(PresentWindow& window,
+                                                       const Layout::FramebufferLayout& layout);
 
     [[nodiscard]] static std::size_t PipelineIndex(Settings::StereoRenderOption render_3d);
 

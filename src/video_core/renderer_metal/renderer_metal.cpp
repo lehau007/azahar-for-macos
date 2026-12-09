@@ -179,12 +179,12 @@ RendererMetal::RendererMetal(Core::System& system, Memory::MemorySystem& memory_
     : RendererBase{system, window, secondary_window}, memory{memory_}, pica{pica_}, instance{},
       scheduler{instance}, rasterizer{memory, pica, custom_tex_manager, *this, instance, scheduler},
       upload_buffer{instance, scheduler, UPLOAD_BUFFER_SIZE, BufferType::Upload},
-      main_window{window, instance, scheduler} {
+      main_window{window, instance} {
     AutoreleasePool pool;
     CompileShaders();
     BuildPipelines();
     if (secondary_window) {
-        second_window = std::make_unique<PresentWindow>(*secondary_window, instance, scheduler);
+        second_window = std::make_unique<PresentWindow>(*secondary_window, instance);
     }
 }
 
@@ -783,15 +783,14 @@ void RendererMetal::RenderScreenshot() {
     settings.screenshot_complete_callback(false);
 }
 
-void RendererMetal::RenderToWindow(PresentWindow& window,
-                                   const Layout::FramebufferLayout& layout) {
-    AutoreleasePool pool;
-    CA::MetalDrawable* drawable = window.AcquireDrawable(layout.width, layout.height);
-    if (!drawable) {
-        return;
+PresentWindow::Frame* RendererMetal::RenderToWindow(PresentWindow& window,
+                                                    const Layout::FramebufferLayout& layout) {
+    if (!window.HasSurface() || layout.width == 0 || layout.height == 0) {
+        return nullptr;
     }
-    DrawScreens(drawable->texture(), layout);
-    window.Present(drawable);
+    PresentWindow::Frame* frame = window.GetRenderFrame(layout.width, layout.height);
+    DrawScreens(frame->texture.get(), layout);
+    return frame;
 }
 
 void RendererMetal::PresentFrame() {
@@ -804,17 +803,29 @@ void RendererMetal::PresentFrame() {
     const bool separate_windows =
         Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows &&
         secondary_window;
-    RenderToWindow(main_window, render_window.GetFramebufferLayout());
+    PresentWindow::Frame* main_frame =
+        RenderToWindow(main_window, render_window.GetFramebufferLayout());
+    PresentWindow::Frame* second_frame = nullptr;
     if (separate_windows) {
         if (!second_window) {
-            second_window = std::make_unique<PresentWindow>(*secondary_window, instance, scheduler);
+            second_window = std::make_unique<PresentWindow>(*secondary_window, instance);
         }
-        RenderToWindow(*second_window, secondary_window->GetFramebufferLayout());
+        second_frame = RenderToWindow(*second_window, secondary_window->GetFramebufferLayout());
         secondary_window->PollEvents();
     }
 
-    // Submit the frame: uploads, fills and the presentation of the drawables (if any).
+    // Submit the frame: uploads, fills and the rendering of the presentation frames (if any).
     scheduler.Flush();
+
+    // Queue the presentation frames only now: their presentation command buffers are then
+    // committed after the one that renders them, on the same queue, so Metal's hazard tracking
+    // orders the copy after the rendering without the render thread waiting.
+    if (main_frame) {
+        main_window.Present(main_frame);
+    }
+    if (second_frame) {
+        second_window->Present(second_frame);
+    }
     rasterizer.TickFrame();
 }
 
@@ -832,18 +843,44 @@ void RendererMetal::LimitFramesAheadOfGpu() {
     previous_game_frame_tick = scheduler.CurrentTick() - 1;
 }
 
-// Stubs of the window presentation contract (renderer_metal.h), to be implemented.
 u64 RendererMetal::PresentedFrameCount() const {
-    return 0;
+    return main_window.PresentedCount();
 }
 
-void RendererMetal::WaitPresentIdle() {}
+void RendererMetal::WaitPresentIdle() {
+    main_window.WaitPresent();
+}
 
 bool RendererMetal::ReadLastPresentedFrame(std::vector<u8>& bgra, u32& width, u32& height) {
     bgra.clear();
     width = 0;
     height = 0;
-    return false;
+    WaitPresentIdle();
+    AutoreleasePool pool;
+    const Ref<MTL::Texture> texture = main_window.LastPresentedTexture();
+    if (!texture) {
+        return false;
+    }
+    const u32 frame_width = static_cast<u32>(texture->width());
+    const u32 frame_height = static_cast<u32>(texture->height());
+    const u32 bytes_per_row = frame_width * 4;
+    const u32 size = bytes_per_row * frame_height;
+    const Ref<MTL::Buffer> readback =
+        Adopt(instance.GetDevice()->newBuffer(size, MTL::ResourceStorageModeShared));
+    if (!readback) {
+        return false;
+    }
+    // Committed after the command buffer that rendered the frame (hazard tracking orders the
+    // read after it). The texture is not rendered into again before the next PresentFrame().
+    scheduler.GetBlitEncoder()->copyFromTexture(
+        texture.get(), 0, 0, MTL::Origin::Make(0, 0, 0),
+        MTL::Size::Make(frame_width, frame_height, 1), readback.get(), 0, bytes_per_row, size);
+    scheduler.Finish();
+    const u8* data = static_cast<const u8*>(readback->contents());
+    bgra.assign(data, data + size);
+    width = frame_width;
+    height = frame_height;
+    return true;
 }
 
 void RendererMetal::NotifySurfaceChanged(bool second) {

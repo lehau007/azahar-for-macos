@@ -19,6 +19,10 @@ class Instance;
 /// Overlapping command buffers are counted once (union of their GPU start/end intervals).
 [[nodiscard]] double GpuBusySeconds();
 
+/// Adds the GPU time of a completed command buffer to GpuBusySeconds(). Call it from the
+/// completion handler of command buffers not submitted through a Scheduler.
+void AccountGpuTime(MTL::CommandBuffer* buffer);
+
 /// Records work into Metal command buffers and tracks GPU progress with monotonically
 /// increasing ticks (backed by an MTL::SharedEvent).
 ///
