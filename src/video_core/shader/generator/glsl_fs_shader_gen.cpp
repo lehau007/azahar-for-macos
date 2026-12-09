@@ -305,10 +305,29 @@ void FragmentModule::WriteDepth() {
     } else {
         out += "float z_over_w = -gl_FragCoord.z;\n";
     }
+    if (profile.is_metal) {
+        // Metal fragment shaders use fast math (see Metal::CompileMsl). The depth of the same
+        // geometry must not depend on the shader (games draw it again with another configuration
+        // and the depth test Equal), so its computation must not be left to the optimizer: an
+        // explicit FMA is rounded once in every shader and every math mode (a * b + c may or may
+        // not be contracted), and the W-buffer division stays correctly rounded.
+        out += "float depth = fma(z_over_w, depth_scale, depth_offset);\n";
+        if (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering) {
+            out += fmt::format("depth = {}(depth, gl_FragCoord.w);\n", MetalPreciseDivide);
+        }
+        return;
+    }
     out += "float depth = z_over_w * depth_scale + depth_offset;\n";
     if (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering) {
         out += "depth /= gl_FragCoord.w;\n";
     }
+}
+
+bool FragmentModule::UsesMetalPreciseDivide() const {
+    return profile.is_metal &&
+           (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering ||
+            (metal_output_merger &&
+             config.framebuffer.depth_format.Value() == FramebufferRegs::DepthFormat::D16));
 }
 
 void FragmentModule::WriteScissor() {
@@ -1508,12 +1527,26 @@ void FragmentModule::WriteMetalIntegerOutputMerger() {
 
 void FragmentModule::WriteMetalDepthOutput() {
     // The PICA truncates the depth value to the depth buffer precision (D16: 16 bits, D24:
-    // 24 bits) while the host conversion to unorm rounds. Writing the truncated value as an exact
-    // fraction q / (2^n - 1) makes the stored value (and the depth test) match bit for bit.
-    // D24 is stored as Depth32Float and converted back with rounding, so it is exact as well.
-    const bool d16 = config.framebuffer.depth_format.Value() == FramebufferRegs::DepthFormat::D16;
-    const std::string_view max_value = d16 ? "65535.0" : "16777215.0";
-    out += fmt::format("gl_FragDepth = floor(clamp(depth, 0.0, 1.0) * {0}) / {0};\n", max_value);
+    // 24 bits) while the host conversion to unorm rounds. Writing the truncated value q as the
+    // correctly rounded fraction q / (2^n - 1) makes the stored value (and the depth test) match
+    // bit for bit. D24 is stored as Depth32Float and converted back with rounding, so it is exact
+    // as well.
+    // Fragment shaders use fast math, where a / b is approximate. q comes from one rounded
+    // multiplication, which no math mode changes; the fraction is computed without the division
+    // operator (checked bit for bit against the precise build on the GPU):
+    //  - D24: for 0 < q < 2^24, q / (2^24 - 1) = q * 2^-24 + q * 2^-24 / (2^24 - 1) and the second
+    //    term is in (ulp / 2, ulp] of q * 2^-24, so the correctly rounded result is the float
+    //    following q * 2^-24: an exact multiplication by a power of two and an increment of the
+    //    bits (checked for every q; the same as U24ToDepth in mtl_blit_helper.cpp).
+    //  - D16: precise::divide (see MetalPreciseDivide).
+    if (config.framebuffer.depth_format.Value() == FramebufferRegs::DepthFormat::D16) {
+        out += fmt::format("gl_FragDepth = {}(floor(clamp(depth, 0.0, 1.0) * 65535.0), 65535.0);\n",
+                           MetalPreciseDivide);
+        return;
+    }
+    out += "float depth_q = floor(clamp(depth, 0.0, 1.0) * 16777215.0);\n"
+           "gl_FragDepth = depth_q == 0.0 ? 0.0 : "
+           "uintBitsToFloat(floatBitsToUint(depth_q * (1.0 / 16777216.0)) + 1u);\n";
 }
 
 void FragmentModule::WriteBlending() {
@@ -2031,6 +2064,17 @@ uvec2 DecodeShadow(uint pixel) {
     return uvec2(pixel >> 8, pixel & 0xFFu);
 }
 )";
+
+    if (UsesMetalPreciseDivide()) {
+        // Metal::SpirvToMsl replaces the division with precise::divide (correctly rounded with
+        // fast math too), see MetalPreciseDivide.
+        out += fmt::format(R"(
+float {}(float mtl_dividend, float mtl_divisor) {{
+    return mtl_dividend / mtl_divisor;
+}}
+)",
+                           MetalPreciseDivide);
+    }
 
     if (profile.is_metal && UseMetalIntegerMath()) {
         // Dot product of the Dot3 combiner operations.

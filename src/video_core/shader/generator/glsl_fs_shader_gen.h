@@ -4,9 +4,18 @@
 
 #pragma once
 
+#include <string_view>
 #include "video_core/shader/generator/pica_fs_config.h"
 
 namespace Pica::Shader::Generator::GLSL {
+
+/// Metal: name of the GLSL helper `float mtl_precise_divide(float mtl_dividend, float
+/// mtl_divisor)` defined by fragment shaders that need a correctly rounded division (W-buffer,
+/// D16 depth output). Metal fragment shaders are compiled with fast math, where the division
+/// operator is approximate; Metal::SpirvToMsl replaces the body of the helper with
+/// precise::divide. A shader whose helper does not survive the translation (inlined by the
+/// SPIR-V optimizer) is compiled without fast math instead.
+constexpr std::string_view MetalPreciseDivide = "mtl_precise_divide";
 
 class FragmentModule {
 public:
@@ -48,6 +57,9 @@ private:
 
     /// Metal: writes gl_FragDepth truncated to the depth buffer precision like the PICA.
     void WriteMetalDepthOutput();
+
+    /// Metal: true if the shader defines and calls the MetalPreciseDivide helper.
+    bool UsesMetalPreciseDivide() const;
 
     /// Writes the code to emulate PICA min/max blending factors
     void WriteBlending();

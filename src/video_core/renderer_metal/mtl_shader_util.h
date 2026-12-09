@@ -39,7 +39,8 @@ class Instance;
  *     FSConfig::UsesSpirvIncompatibleConfig() (shadow cube, shadow rendering, min/max blend).
  *   - Vertex: GLSL from glsl_shader_gen (Vulkan dialect) compiled with glslang.
  *   - SPIR-V is translated to MSL 3.0 (macOS 13+) with SPIRV-Cross, then compiled at runtime
- *     with MTLDevice::newLibrary (fast math disabled, invariance preserved).
+ *     with MTLDevice::newLibrary (invariance preserved; fast math for fragment shaders only, see
+ *     MslMath).
  * The entry point of every generated function is "main0".
  *
  * Resource binding mapping (Vulkan descriptor set/binding -> Metal argument table index)
@@ -116,6 +117,17 @@ enum class ShaderStage : u32 {
     Fragment,
 };
 
+/// Floating-point optimizations allowed when compiling MSL.
+enum class MslMath : u32 {
+    /// No transformation that changes results (MTLMathModeSafe, precise math functions): IEEE
+    /// division, no reassociation. a * b + c is still contracted to an FMA.
+    Precise,
+    /// Fragment shaders: reassociation, approximate division and fast math functions, with Inf and
+    /// NaN honored (MTLMathModeRelaxed; fastMathEnabled before macOS 15). The generators keep the
+    /// computations that must be exact out of reach of these optimizations.
+    Fast,
+};
+
 /// Result of compiling one shader to a Metal function.
 struct ShaderCompileResult {
     Ref<MTL::Function> function; ///< Null on failure.
@@ -148,13 +160,16 @@ struct ShaderCompileResult {
                                                std::span<const u32> spirv, ShaderStage stage);
 
 /// Translates SPIR-V to MSL 3.0 with SPIRV-Cross using the ShaderBinding mapping. Returns an empty
-/// string and fills `error` on failure. Entry point is always named "main0". Thread-safe.
+/// string and fills `error` on failure. Entry point is always named "main0". The body of the
+/// GLSL::MetalPreciseDivide helper, if present, becomes precise::divide. Thread-safe.
 [[nodiscard]] std::string SpirvToMsl(std::span<const u32> spirv, ShaderStage stage,
                                      std::string* error = nullptr);
 
 /// Compiles MSL source at runtime and returns the function `entry_point`. Thread-safe.
+/// AZAHAR_MTL_EXP_FAST_MATH=1 compiles every shader with fastMathEnabled instead of `math`.
 [[nodiscard]] ShaderCompileResult CompileMsl(const Instance& instance, std::string_view msl,
-                                             std::string_view entry_point = "main0");
+                                             std::string_view entry_point = "main0",
+                                             MslMath math = MslMath::Precise);
 
 /// Generates, translates and compiles the fragment shader for a PICA fragment configuration.
 [[nodiscard]] ShaderCompileResult CompileFragmentShader(const Instance& instance,
