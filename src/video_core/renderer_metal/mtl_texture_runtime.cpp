@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <vector>
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -268,8 +269,13 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
         return true;
     }
 
-    AutoreleasePool pool;
-    MTL::BlitCommandEncoder* encoder = scheduler.GetBlitEncoder();
+    struct CopyRegion {
+        u32 src_layer, src_level, src_x, src_y;
+        u32 dst_layer, dst_level, dst_x, dst_y;
+        u32 width, height;
+    };
+    std::vector<CopyRegion> regions;
+    regions.reserve(copies.size());
     for (const VideoCore::TextureCopy& copy : copies) {
         // Clamp to both textures so a mismatch (e.g. cube faces of a lower scale) cannot read or
         // write outside a level.
@@ -288,12 +294,23 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
         if (width == 0 || height == 0) {
             continue;
         }
-        encoder->copyFromTexture(src_texture, copy.src_layer, copy.src_level,
-                                 MTL::Origin::Make(copy.src_offset.x, copy.src_offset.y, 0),
-                                 MTL::Size::Make(width, height, 1), dst_texture, copy.dst_layer,
-                                 copy.dst_level,
-                                 MTL::Origin::Make(copy.dst_offset.x, copy.dst_offset.y, 0));
+        regions.push_back(CopyRegion{copy.src_layer, copy.src_level, copy.src_offset.x,
+                                     copy.src_offset.y, copy.dst_layer, copy.dst_level,
+                                     copy.dst_offset.x, copy.dst_offset.y, width, height});
     }
+    // Same as before deferred encoding: a blit encoder is opened even when every region was
+    // clamped away (it ends the open render pass).
+    scheduler.Record([src = Retain(src_texture), dst = Retain(dst_texture),
+                      regions = std::move(regions)](CommandContext& ctx) {
+        MTL::BlitCommandEncoder* encoder = ctx.BlitEncoder();
+        for (const CopyRegion& region : regions) {
+            encoder->copyFromTexture(src.get(), region.src_layer, region.src_level,
+                                     MTL::Origin::Make(region.src_x, region.src_y, 0),
+                                     MTL::Size::Make(region.width, region.height, 1), dst.get(),
+                                     region.dst_layer, region.dst_level,
+                                     MTL::Origin::Make(region.dst_x, region.dst_y, 0));
+        }
+    });
     return true;
 }
 
@@ -330,10 +347,12 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
         const u32 height = rect.GetHeight();
         temporary = CreateTexture(width, height, 1, TextureType::Texture2D,
                                   src_texture->pixelFormat(), 1, {});
-        MTL::BlitCommandEncoder* encoder = scheduler.GetBlitEncoder();
-        encoder->copyFromTexture(src_texture, blit.src_layer, blit.src_level,
-                                 MTL::Origin::Make(x, y, 0), MTL::Size::Make(width, height, 1),
-                                 temporary.get(), 0, 0, MTL::Origin::Make(0, 0, 0));
+        scheduler.Record([src = Retain(src_texture), tmp = temporary, layer = blit.src_layer,
+                          level = blit.src_level, x, y, width, height](CommandContext& ctx) {
+            ctx.BlitEncoder()->copyFromTexture(src.get(), layer, level, MTL::Origin::Make(x, y, 0),
+                                               MTL::Size::Make(width, height, 1), tmp.get(), 0, 0,
+                                               MTL::Origin::Make(0, 0, 0));
+        });
         src.texture = temporary.get();
         src.level = 0;
         src.slice = 0;
@@ -367,8 +386,9 @@ void TextureRuntime::GenerateMipmaps(Surface& surface) {
     if (!texture || surface.info.is_depth || texture->mipmapLevelCount() <= 1) {
         return;
     }
-    AutoreleasePool pool;
-    scheduler.GetBlitEncoder()->generateMipmaps(texture);
+    scheduler.Record([texture = Retain(texture)](CommandContext& ctx) {
+        ctx.BlitEncoder()->generateMipmaps(texture.get());
+    });
 }
 
 bool TextureRuntime::NeedsConversion(const Surface& surface) const {
@@ -490,7 +510,9 @@ MTL::Texture* Surface::CopyTexture() {
                                       source->pixelFormat(), 1, DebugName(res_scale != 1));
     }
     // Ends the render pass that wrote the source, so the copy sees those draws.
-    runtime->scheduler.GetBlitEncoder()->copyFromTexture(source, copy.get());
+    runtime->scheduler.Record([source = Retain(source), copy = copy](CommandContext& ctx) {
+        ctx.BlitEncoder()->copyFromTexture(source.get(), copy.get());
+    });
     return copy.get();
 }
 
@@ -511,19 +533,23 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
 
     const u32 stencil_offset = PrepareDepthUpload(info.layout, staging.mapped, num_pixels);
 
-    MTL::BlitCommandEncoder* encoder = runtime->scheduler.GetBlitEncoder();
-    if (info.has_stencil) {
-        encoder->copyFromBuffer(buffer, upload.buffer_offset, bytes_per_row,
-                                bytes_per_row * rect_height, size, base, 0, upload.texture_level,
-                                origin, MTL::BlitOptionDepthFromDepthStencil);
-        encoder->copyFromBuffer(buffer, upload.buffer_offset + stencil_offset, rect_width,
-                                num_pixels, size, base, 0, upload.texture_level, origin,
-                                MTL::BlitOptionStencilFromDepthStencil);
-    } else {
-        encoder->copyFromBuffer(buffer, upload.buffer_offset, bytes_per_row,
-                                bytes_per_row * rect_height, size, base, 0, upload.texture_level,
-                                origin);
-    }
+    runtime->scheduler.Record([buffer, base = Retain(base), offset = upload.buffer_offset,
+                               level = upload.texture_level, bytes_per_row, rect_height,
+                               rect_width, num_pixels, origin, size, stencil_offset,
+                               has_stencil = info.has_stencil](CommandContext& ctx) {
+        MTL::BlitCommandEncoder* encoder = ctx.BlitEncoder();
+        if (has_stencil) {
+            encoder->copyFromBuffer(buffer, offset, bytes_per_row, bytes_per_row * rect_height,
+                                    size, base.get(), 0, level, origin,
+                                    MTL::BlitOptionDepthFromDepthStencil);
+            encoder->copyFromBuffer(buffer, offset + stencil_offset, rect_width, num_pixels, size,
+                                    base.get(), 0, level, origin,
+                                    MTL::BlitOptionStencilFromDepthStencil);
+        } else {
+            encoder->copyFromBuffer(buffer, offset, bytes_per_row, bytes_per_row * rect_height,
+                                    size, base.get(), 0, level, origin);
+        }
+    });
     runtime->upload_buffer.Commit(staging.size);
 
     if (res_scale != 1) {
@@ -565,10 +591,14 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
 
         const u32 copy_width = std::min(tex_width, LevelSize(target->width(), level));
         const u32 copy_height = std::min(tex_height, LevelSize(target->height(), level));
-        runtime->scheduler.GetBlitEncoder()->copyFromBuffer(
-            buffer.Handle(), offset, bytes_per_row, bytes_per_row * blocks_y,
-            MTL::Size::Make(copy_width, copy_height, 1), target, 0, level,
-            MTL::Origin::Make(0, 0, 0));
+        runtime->scheduler.Record([source = buffer.Handle(), offset = offset, bytes_per_row,
+                                   blocks_y, copy_width, copy_height, target = Retain(target),
+                                   level](CommandContext& ctx) {
+            ctx.BlitEncoder()->copyFromBuffer(source, offset, bytes_per_row,
+                                              bytes_per_row * blocks_y,
+                                              MTL::Size::Make(copy_width, copy_height, 1),
+                                              target.get(), 0, level, MTL::Origin::Make(0, 0, 0));
+        });
     };
 
     upload(Type::Base, material->textures[0]);
@@ -600,22 +630,26 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
     const MTL::Size size = MTL::Size::Make(rect_width, rect_height, 1);
     MTL::Buffer* buffer = runtime->download_buffer.Handle();
 
-    MTL::BlitCommandEncoder* encoder = runtime->scheduler.GetBlitEncoder();
-    if (info.has_stencil) {
-        encoder->copyFromTexture(base, 0, download.texture_level, origin, size, buffer,
-                                 download.buffer_offset, bytes_per_row,
-                                 bytes_per_row * rect_height,
-                                 MTL::BlitOptionDepthFromDepthStencil);
-        encoder->copyFromTexture(base, 0, download.texture_level, origin, size, buffer,
-                                 download.buffer_offset + 4 * num_pixels, rect_width, num_pixels,
-                                 MTL::BlitOptionStencilFromDepthStencil);
-    } else {
-        encoder->copyFromTexture(base, 0, download.texture_level, origin, size, buffer,
-                                 download.buffer_offset, bytes_per_row,
-                                 bytes_per_row * rect_height);
-    }
+    runtime->scheduler.Record([buffer, base = Retain(base), offset = download.buffer_offset,
+                               level = download.texture_level, bytes_per_row, rect_height,
+                               rect_width, num_pixels, origin, size,
+                               has_stencil = info.has_stencil](CommandContext& ctx) {
+        MTL::BlitCommandEncoder* encoder = ctx.BlitEncoder();
+        if (has_stencil) {
+            encoder->copyFromTexture(base.get(), 0, level, origin, size, buffer, offset,
+                                     bytes_per_row, bytes_per_row * rect_height,
+                                     MTL::BlitOptionDepthFromDepthStencil);
+            encoder->copyFromTexture(base.get(), 0, level, origin, size, buffer,
+                                     offset + 4 * num_pixels, rect_width, num_pixels,
+                                     MTL::BlitOptionStencilFromDepthStencil);
+        } else {
+            encoder->copyFromTexture(base.get(), 0, level, origin, size, buffer, offset,
+                                     bytes_per_row, bytes_per_row * rect_height);
+        }
+    });
 
-    // The cache encodes the staging data right after this call returns.
+    // The cache encodes the staging data right after this call returns: execute every recorded
+    // closure and wait for the GPU.
     runtime->scheduler.Finish();
     FinishDepthDownload(info.layout, staging.mapped, num_pixels);
     runtime->download_buffer.Commit(staging.size);

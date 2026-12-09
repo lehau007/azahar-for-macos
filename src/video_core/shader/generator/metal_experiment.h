@@ -25,6 +25,12 @@ namespace Pica::Shader::Generator {
 ///                                  (by default they write MSL directly, see msl_prelude.h; only
 ///                                  shadow rendering fragment shaders use glslang). Same images,
 ///                                  for A/B comparisons of the shader creation time
+///   AZAHAR_MTL_EXP_SYNC_RECORD     no recording thread and no compile workers: the scheduler
+///                                  runs recorded closures immediately on the calling thread and
+///                                  the pipeline cache compiles shaders and pipelines in the
+///                                  lookups (like Vulkan with its worker disabled). Same images,
+///                                  for A/B comparisons and debugging. Read when a Scheduler or
+///                                  PipelineCache is constructed
 inline bool MetalExperiment(const char* name) {
     const char* value = std::getenv(name);
     return value && value[0] == '1';

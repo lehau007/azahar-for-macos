@@ -20,6 +20,7 @@ class EmuWindow;
 namespace Metal {
 
 class Instance;
+class Scheduler;
 
 /// Presents frames to the CAMetalLayer of one emulator window (WindowSystemInfo::render_surface).
 /// A window without a layer (headless) is valid: HasSurface() is then false.
@@ -72,10 +73,13 @@ public:
     /// still queued for presentation.
     [[nodiscard]] Frame* GetRenderFrame(u32 width, u32 height);
 
-    /// Queues a frame for presentation. The command buffer that renders into the frame must have
-    /// been committed: the presentation command buffer is committed after it on the same queue,
-    /// which orders the two on the GPU (hazard tracking).
-    void Present(Frame* frame);
+    /// Queues a frame for presentation. The commit of the command buffer that renders into the
+    /// frame must have been recorded (Scheduler::Flush): the presentation command buffer is
+    /// committed after it on the same queue, which orders the two on the GPU (hazard tracking).
+    /// With the present thread the frame is handed to it by a closure recorded after that commit
+    /// (executed by the scheduler's recording thread, like the Vulkan backend); without it the
+    /// scheduler is drained first.
+    void Present(Frame* frame, Scheduler& scheduler);
 
     /// Blocks until every queued frame has been presented (presentation committed).
     void WaitPresent();

@@ -186,23 +186,33 @@ void PresentWindow::RecreateFrame(Frame* frame, u32 width, u32 height) {
     frame->height = height;
 }
 
-void PresentWindow::Present(Frame* frame) {
+void PresentWindow::Present(Frame* frame, Scheduler& scheduler) {
     frame->layer = layer;
     frame->vsync = Settings::values.use_vsync.GetValue();
 
     if (!use_present_thread) {
+        // The frame's command buffer must be committed before the presentation one.
+        scheduler.WaitWorker();
         CopyToDrawable(frame);
         std::scoped_lock lock{queue_mutex};
         free_queue.push(frame);
         return;
     }
 
+    // Counted now so that WaitPresent() covers the frame before the closure ran.
     {
         std::scoped_lock lock{queue_mutex};
-        present_queue.push(frame);
         ++pending;
     }
-    frame_cv.notify_one();
+    // Executed by the recording thread after the commit of the frame's command buffer.
+    scheduler.Record([this, frame](CommandContext&) {
+        {
+            std::scoped_lock lock{queue_mutex};
+            present_queue.push(frame);
+        }
+        frame_cv.notify_one();
+    });
+    scheduler.DispatchWork();
 }
 
 void PresentWindow::WaitPresent() {

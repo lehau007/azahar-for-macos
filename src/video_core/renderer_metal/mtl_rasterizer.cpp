@@ -86,7 +86,11 @@ RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory, Pica::PicaCore& p
     dummy_uint_texture->setLabel(MakeNSString("Dummy r32uint"));
 }
 
-RasterizerMetal::~RasterizerMetal() = default;
+RasterizerMetal::~RasterizerMetal() {
+    // Recorded draws reference pipeline cache entries and stream buffers: execute them all
+    // before those are destroyed.
+    scheduler.Finish();
+}
 
 void RasterizerMetal::TickFrame() {
     res_cache.TickFrame();
@@ -246,7 +250,7 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
     if (!accelerate) {
         pipeline_info.state.vertex_layout = software_layout;
     }
-    // A future, created on a pipeline worker.
+    // A future: created on a pipeline worker, waited for on the recording thread.
     const Pipeline* pipeline =
         pipeline_cache.GetRenderPipeline(*vs, *fragment_shader, pipeline_info);
     if (!pipeline) {
@@ -263,7 +267,8 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
         pipeline_cache.GetDepthStencilState(depth_stencil);
 
     // 4. Stream buffer uploads. Vertex/index data goes last so that nothing can submit the
-    //    command buffer between their Commit() and the draw.
+    //    command buffer between their Commit() and the draw being recorded (the draw must be
+    //    recorded in the tick its data was committed in).
     SyncLightingLuts();
     SyncProcTexLuts();
     if (accelerate && pica.vs_setup.uniforms_dirty) {
@@ -284,83 +289,113 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
         binding_offsets[0] = offset;
     }
 
-    // The pipeline may still be compiling (the shaders of the previous draws compile
-    // concurrently meanwhile). A creation failure was logged: skip the draw.
-    pipeline->Wait();
-    if (!pipeline->state) {
-        vertex_batch.clear();
-        return;
-    }
-
-    // 5. Render pass and encoder.
-    MTL::RenderPassDescriptor* pass = MTL::RenderPassDescriptor::renderPassDescriptor();
+    // 5. Record the draw: everything is captured by value, the textures that the rasterizer
+    //    cache may destroy before the closure runs are retained.
+    DrawCommand command{};
     if (color_texture) {
-        MTL::RenderPassColorAttachmentDescriptor* color = pass->colorAttachments()->object(0);
-        color->setTexture(color_texture);
-        color->setLevel(framebuffer.color_level);
-        color->setLoadAction(MTL::LoadActionLoad);
-        color->setStoreAction(MTL::StoreActionStore);
+        command.pass.color = RenderAttachment{
+            .texture = Retain(color_texture),
+            .level = framebuffer.color_level,
+            .slice = 0,
+            .load = MTL::LoadActionLoad,
+            .store = MTL::StoreActionStore,
+        };
     }
     // The scratch depth buffer is loaded (its contents are irrelevant) rather than cleared so
     // that consecutive draws can share one render encoder; it is never stored.
     const MTL::StoreAction depth_store =
         dummy_depth ? MTL::StoreActionDontCare : MTL::StoreActionStore;
-    MTL::RenderPassDepthAttachmentDescriptor* depth = pass->depthAttachment();
-    depth->setTexture(depth_texture);
-    depth->setLevel(depth_level);
-    depth->setLoadAction(MTL::LoadActionLoad);
-    depth->setStoreAction(depth_store);
+    command.pass.depth = RenderAttachment{
+        .texture = Retain(depth_texture),
+        .level = depth_level,
+        .slice = 0,
+        .load = MTL::LoadActionLoad,
+        .store = depth_store,
+    };
     if (depth_has_stencil) {
-        MTL::RenderPassStencilAttachmentDescriptor* stencil = pass->stencilAttachment();
-        stencil->setTexture(depth_texture);
-        stencil->setLevel(depth_level);
-        stencil->setLoadAction(MTL::LoadActionLoad);
-        stencil->setStoreAction(depth_store);
+        command.pass.stencil = command.pass.depth;
     }
-
-    MTL::RenderCommandEncoder* encoder = scheduler.GetRenderEncoder(pass);
-    encoder->setRenderPipelineState(pipeline->state.get());
-    encoder->setDepthStencilState(depth_stencil_state);
+    command.pipeline = pipeline;
+    command.depth_stencil = depth_stencil_state;
 
     // Vulkan-style viewport (y down in framebuffer space): flip with a negative height.
     const auto viewport = fb_helper.Viewport();
-    encoder->setViewport(MTL::Viewport{
+    command.viewport = MTL::Viewport{
         .originX = static_cast<double>(viewport.x),
         .originY = static_cast<double>(viewport.y + viewport.height),
         .width = static_cast<double>(viewport.width),
         .height = -static_cast<double>(viewport.height),
         .znear = 0.0,
         .zfar = 1.0,
-    });
+    };
     const u32 scissor_left = std::min<u32>(draw_rect.left, target_width);
     const u32 scissor_bottom = std::min<u32>(draw_rect.bottom, target_height);
-    encoder->setScissorRect(MTL::ScissorRect{
+    command.scissor = MTL::ScissorRect{
         .x = scissor_left,
         .y = scissor_bottom,
         .width = std::min<u32>(draw_rect.right, target_width) - scissor_left,
         .height = std::min<u32>(draw_rect.top, target_height) - scissor_bottom,
-    });
-    BindDrawState(encoder, accelerate);
+    };
+    FillDrawState(command, accelerate);
 
-    // 6. Draw.
     if (accelerate) {
-        const MTL::PrimitiveType type = regs.pipeline.triangle_topology == TriangleTopology::Strip
-                                            ? MTL::PrimitiveTypeTriangleStrip
-                                            : MTL::PrimitiveTypeTriangle;
-        if (index_count > 0) {
-            encoder->drawIndexedPrimitives(type, index_count, MTL::IndexTypeUInt32,
-                                           stream_buffer.Handle(), index_offset);
-        } else if (regs.pipeline.triangle_topology != TriangleTopology::Fan) {
-            encoder->drawPrimitives(type, NS::UInteger{0}, regs.pipeline.num_vertices);
-        }
+        command.primitive = regs.pipeline.triangle_topology == TriangleTopology::Strip
+                                ? MTL::PrimitiveTypeTriangleStrip
+                                : MTL::PrimitiveTypeTriangle;
+        command.index_count = index_count;
+        command.index_offset = index_offset;
+        command.vertex_count = index_count == 0 &&
+                                       regs.pipeline.triangle_topology != TriangleTopology::Fan
+                                   ? regs.pipeline.num_vertices
+                                   : 0;
     } else {
-        encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger{0},
-                                static_cast<NS::UInteger>(vertex_batch.size()));
+        command.primitive = MTL::PrimitiveTypeTriangle;
+        command.vertex_count = static_cast<u32>(vertex_batch.size());
     }
+
+    scheduler.Record([command = std::move(command)](CommandContext& ctx) {
+        command.Encode(ctx);
+    });
 
     vertex_batch.clear();
     vs_data_dirty = false;
     fs_data_dirty = false;
+}
+
+void RasterizerMetal::DrawCommand::Encode(CommandContext& ctx) const {
+    // The pipeline may still be compiling: wait here, on the recording thread.
+    pipeline->Wait();
+    if (!pipeline->state) {
+        return; // Creation failed (logged by the pipeline cache): skip the draw.
+    }
+    MTL::RenderCommandEncoder* encoder = ctx.RenderEncoder(pass);
+    encoder->setRenderPipelineState(pipeline->state.get());
+    encoder->setDepthStencilState(depth_stencil);
+    encoder->setViewport(viewport);
+    encoder->setScissorRect(scissor);
+    encoder->setCullMode(cull_mode);
+    encoder->setFrontFacingWinding(front_face);
+    encoder->setStencilReferenceValue(stencil_reference);
+    encoder->setBlendColor(blend_color[0], blend_color[1], blend_color[2], blend_color[3]);
+
+    // Uniform blocks (all well below the 4 KiB setBytes limit).
+    encoder->setVertexBytes(&vs_pica_data, sizeof(vs_pica_data), ShaderBinding::VSPicaUniforms);
+    encoder->setVertexBytes(vs_bytes.data(), vs_bytes.size(), ShaderBinding::VSUniforms);
+    encoder->setFragmentBytes(&fs_data, sizeof(fs_data), ShaderBinding::FSUniforms);
+
+    for (u32 i = 0; i < binding_count; ++i) {
+        encoder->setVertexBuffer(vertex_buffer, binding_offsets[i],
+                                 ShaderBinding::VertexBufferBase + i);
+    }
+    encoder->setFragmentTextures(textures.data(), NS::Range::Make(0, textures.size()));
+    encoder->setFragmentSamplerStates(samplers.data(), NS::Range::Make(0, samplers.size()));
+
+    if (index_count > 0) {
+        encoder->drawIndexedPrimitives(primitive, index_count, MTL::IndexTypeUInt32, vertex_buffer,
+                                       index_offset);
+    } else if (vertex_count > 0) {
+        encoder->drawPrimitives(primitive, NS::UInteger{0}, vertex_count);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -449,44 +484,48 @@ MTL::Texture* RasterizerMetal::GetScratchDepthTexture(u32 width, u32 height) {
     return texture.get();
 }
 
-void RasterizerMetal::BindDrawState(MTL::RenderCommandEncoder* encoder, bool accelerate) {
-    encoder->setCullMode(cull_mode);
-    encoder->setFrontFacingWinding(front_face);
-    encoder->setStencilReferenceValue(stencil_reference);
-    encoder->setBlendColor(blend_color[0], blend_color[1], blend_color[2], blend_color[3]);
+void RasterizerMetal::FillDrawState(DrawCommand& command, bool accelerate) {
+    command.cull_mode = cull_mode;
+    command.front_face = front_face;
+    command.stencil_reference = stencil_reference;
+    command.blend_color = blend_color;
 
-    // Uniform blocks (all well below the 4 KiB setBytes limit).
-    encoder->setVertexBytes(&vs_pica_data, sizeof(vs_pica_data), ShaderBinding::VSPicaUniforms);
+    command.vs_pica_data = vs_pica_data;
     // vs_data with the PICA viewport half size in the std140 padding after flip_viewport, read
     // by the Metal vertex shaders to snap positions to the 1/16 pixel grid (GetVSUniformBlock).
     using VSUniformData = Pica::Shader::Generator::VSUniformData;
     static_assert(offsetof(VSUniformData, clip_coef) == 16);
     constexpr std::size_t ViewportHalfOffset = 8;
-    std::array<u8, sizeof(VSUniformData)> vs_bytes;
-    std::memcpy(vs_bytes.data(), &vs_data, sizeof(vs_data));
+    std::memcpy(command.vs_bytes.data(), &vs_data, sizeof(vs_data));
     const std::array<float, 2> viewport_half{
         Pica::f24::FromRaw(regs.rasterizer.viewport_size_x).ToFloat32(),
         Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32()};
-    std::memcpy(vs_bytes.data() + ViewportHalfOffset, viewport_half.data(), sizeof(viewport_half));
-    encoder->setVertexBytes(vs_bytes.data(), vs_bytes.size(), ShaderBinding::VSUniforms);
-    encoder->setFragmentBytes(&fs_data, sizeof(fs_data), ShaderBinding::FSUniforms);
+    std::memcpy(command.vs_bytes.data() + ViewportHalfOffset, viewport_half.data(),
+                sizeof(viewport_half));
+    command.fs_data = fs_data;
 
     // Vertex buffers.
     const VertexLayout& layout =
         accelerate ? pipeline_info.state.vertex_layout : software_layout;
-    for (u32 i = 0; i < layout.binding_count; ++i) {
-        encoder->setVertexBuffer(stream_buffer.Handle(), binding_offsets[i],
-                                 ShaderBinding::VertexBufferBase + i);
+    command.vertex_buffer = stream_buffer.Handle();
+    command.binding_count = layout.binding_count;
+    command.binding_offsets = binding_offsets;
+
+    // Fragment resources. Textures owned by the rasterizer (and the null surfaces of the cache,
+    // which live as long as it) are referenced raw; the others (surfaces, their copies and
+    // views) are retained by the command.
+    command.textures = fragment_resources.textures;
+    command.samplers = fragment_resources.samplers;
+    const MTL::Texture* null_texture = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID).Texture();
+    const MTL::Texture* null_cube = res_cache.GetSurface(VideoCore::NULL_SURFACE_CUBE_ID).Texture();
+    for (std::size_t i = 0; i < command.textures.size(); ++i) {
+        MTL::Texture* texture = command.textures[i];
+        if (texture && texture != null_texture && texture != null_cube &&
+            texture != dummy_uint_texture.get() && texture != texture_lf_view.get() &&
+            texture != texture_rg_view.get() && texture != texture_rgba_view.get()) {
+            command.keep_alive[i] = Retain(texture);
+        }
     }
-
-    BindFragmentResources(encoder);
-}
-
-void RasterizerMetal::BindFragmentResources(MTL::RenderCommandEncoder* encoder) {
-    encoder->setFragmentTextures(fragment_resources.textures.data(),
-                                 NS::Range::Make(0, fragment_resources.textures.size()));
-    encoder->setFragmentSamplerStates(fragment_resources.samplers.data(),
-                                      NS::Range::Make(0, fragment_resources.samplers.size()));
 }
 
 // ---------------------------------------------------------------------------------------------

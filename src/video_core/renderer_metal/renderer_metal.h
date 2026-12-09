@@ -133,18 +133,29 @@ private:
     void FillScreen(Common::Vec3<u8> color, PresentScreen& screen);
     void ConfigureScreenTexture(PresentScreen& screen, u32 width, u32 height);
 
-    /// Draws the layout into `target` (cleared to the background color first).
+    /// One draw of the presentation pass, collected by DrawScreens() and encoded by a recorded
+    /// closure (the screen textures are retained until then).
+    struct PresentDraw {
+        bool cursor{};
+        std::array<float, 24> vertices{};
+        u32 vertex_bytes{};
+        u32 vertex_count{};
+        PresentDrawInfo info{};
+        Ref<MTL::Texture> screen_l;
+        Ref<MTL::Texture> screen_r;
+        float opacity{1.0f}; ///< Blend color alpha (opacity of the second layer)
+    };
+
+    /// Records the drawing of the layout into `target` (cleared to the background color first).
     void DrawScreens(MTL::Texture* target, const Layout::FramebufferLayout& layout);
-    void DrawTopScreen(MTL::RenderCommandEncoder* encoder, const Layout::FramebufferLayout& layout,
+    void DrawTopScreen(const Layout::FramebufferLayout& layout,
                        const Common::Rectangle<u32>& top_screen);
-    void DrawBottomScreen(MTL::RenderCommandEncoder* encoder,
-                          const Layout::FramebufferLayout& layout,
+    void DrawBottomScreen(const Layout::FramebufferLayout& layout,
                           const Common::Rectangle<u32>& bottom_screen);
-    void DrawSingleScreen(MTL::RenderCommandEncoder* encoder, u32 screen_id_l, u32 screen_id_r,
-                          float x, float y, float w, float h,
+    void DrawSingleScreen(u32 screen_id_l, u32 screen_id_r, float x, float y, float w, float h,
                           Layout::DisplayOrientation orientation);
-    void DrawCursor(MTL::RenderCommandEncoder* encoder, const Layout::FramebufferLayout& layout);
-    void ApplySecondLayerOpacity(MTL::RenderCommandEncoder* encoder, float alpha);
+    void DrawCursor(const Layout::FramebufferLayout& layout);
+    void ApplySecondLayerOpacity(float alpha);
 
     /// Renders and reads back a pending screenshot request.
     void RenderScreenshot();
@@ -176,6 +187,8 @@ private:
 
     std::array<PresentScreen, 3> screens;
     PresentDrawInfo draw_info{};
+    std::vector<PresentDraw> present_draws;
+    float second_layer_opacity{1.0f};
     std::size_t current_pipeline{};
     u64 previous_game_frame_tick{};
 };
