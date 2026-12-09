@@ -13,6 +13,9 @@
 // and presentation uses nearest filtering, so results are exact up to format expansion.
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <future>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -30,6 +33,7 @@
 #include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/renderer_metal/mtl_common.h"
 #include "video_core/renderer_metal/mtl_instance.h"
+#include "video_core/renderer_metal/mtl_present.h"
 #include "video_core/renderer_metal/renderer_metal.h"
 
 using namespace MetalTest;
@@ -707,4 +711,37 @@ TEST_CASE("Asynchronous presentation overlaps the emulation thread", "[metal][t7
     // finds a free frame: about 1 ms per call at most.
     CHECK(async_total < 0.040);
     CHECK(async_total * 3.0 < sync_total);
+}
+
+TEST_CASE("Destroying idle present windows never hangs", "[metal][t7][t7win][t7shutdown]") {
+    REQUIRE_METAL_DEVICE();
+    // The present thread waits for queued frames with its stop token. The destructor must wake
+    // it even when the stop request lands between the thread's predicate check and its wait
+    // (std::condition_variable_any's stop callback notifies without the queue mutex). The race
+    // window is small: many short-lived windows make it likely to be hit (about one run in two
+    // hung before the fix; a run takes about 5 s). A hang is reported by the watchdog below
+    // instead of blocking the whole test run.
+    ScopedAsyncPresentation async_setting{true};
+    const Metal::Instance instance;
+    REQUIRE(instance.IsValid());
+    LayerWindow window{64, 64};
+    constexpr u32 ITERATIONS = 50000;
+    auto run = std::async(std::launch::async, [&] {
+        for (u32 i = 0; i < ITERATIONS; ++i) {
+            Metal::AutoreleasePool pool;
+            Metal::PresentWindow present{window, instance};
+            // Sweep the delay before destruction so that the stop request lands at every point
+            // of the present thread's startup and wait.
+            for (volatile u32 spin = 0; spin < (i % 256) * 16; spin = spin + 1) {
+            }
+        }
+    });
+    if (run.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+        std::fprintf(stderr, "PresentWindow destruction hung (lost stop wakeup)\n");
+        std::fflush(stderr);
+        // The hung present thread cannot be joined: leave the process.
+        std::_Exit(1);
+    }
+    run.get();
+    SUCCEED("every present window was destroyed");
 }

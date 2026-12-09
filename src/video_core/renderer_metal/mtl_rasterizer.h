@@ -80,6 +80,15 @@ public:
         return accelerated_draw_count;
     }
 
+    /// Test hooks: the vertex/index stream buffer and the lighting/fog LUT buffer, so that tests
+    /// can position the rings and force a wrap in the middle of a draw.
+    [[nodiscard]] StreamBuffer& GetStreamBufferForTest() noexcept {
+        return stream_buffer;
+    }
+    [[nodiscard]] StreamBuffer& GetLightingFogLutBufferForTest() noexcept {
+        return texture_lf_buffer;
+    }
+
 private:
     /// Fragment-stage resources bound for a draw. Filled by the Sync* hooks before the encoder
     /// is acquired, bound by BindFragmentResources(). Every slot the generated fragment shaders
