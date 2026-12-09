@@ -238,3 +238,54 @@ Phase 4 (in progress):
   - It shows 5 + 5 compile workers.
   - It shows the present threads calling `nextDrawable`/`presentDrawable`.
   - Not checked visually: the session has no screen recording permission.
+
+## TODO from the independent review (2026-12-09)
+
+Source: `REVIEW-2026-12-09.md`, an Antigravity/Gemini review of `1cffd94d4..metal-renderer`. It
+reproduced every claimed test, image and benchmark result. Items 1 and 2 were confirmed by
+reading the code. Write the tests first, as usual.
+
+1. MAJOR: `PresentWindow::~PresentWindow` can hang (`mtl_present.cpp:91-96`).
+   - Cause: `request_stop()` then `join()`. The stop callback of `Common::CondvarWait`
+     notifies without `queue_mutex`, so the wakeup can be lost.
+   - Fix as in `StatefulThreadWorker` (`thread_worker.h:79-91`): after `request_stop()`, lock
+     and unlock `queue_mutex`, then `frame_cv.notify_all()`.
+   - Test: destroy an idle or 1-frame `PresentWindow` in a tight loop.
+2. MAJOR (pre-existing): stream buffer wrap in the middle of `RasterizerMetal::Draw`
+   (`mtl_rasterizer.cpp:269-290, 686-806`).
+   - Cause: up to three `stream_buffer.Map()` per draw (vertex arrays, fixed attributes,
+     indices), plus the LUT buffers. A wrap in a later `Map()` flushes the tick before the draw
+     is recorded. It can overwrite the vertex data just written, and it leaves earlier uploads
+     guarded by a completed tick.
+   - Fix: one `Map()` for vertex arrays + fixed attributes + indices. Redo the LUT syncs if
+     `CurrentTick()` changed.
+   - Test: a stress test that forces a wrap in the middle of a draw.
+3. Minor: RGB565 does not read back alpha 255 on GPUs without packed 16-bit formats.
+   - Where: `glsl_fs_shader_gen.cpp:1439`, also in the integer merger. Treat `RGB565` like
+     `RGB8`. Affects Intel/AMD Macs (the RGBA8 fallback).
+4. Minor, tests: `[t9]`.
+   - `ScopedCompileDelay` must restore the previous value of the variable, not unset it.
+   - Derive the concurrency bound from the number of shader workers (fails on 4 cores or
+     fewer).
+5. Minor: `AccountGpuTime` loses intervals when completion handlers run out of order. Keep raw
+   intervals and merge them on query. Affects benchmark numbers only.
+6. Minor: `PipelineCache::profile` is read and written without a lock. Lock it, or narrow the
+   thread-safety comment in the header.
+7. Minor: present copy (`mtl_present.cpp:36-38, 280-286`).
+   - Compare the drawable size as CGFloat.
+   - Clamp or sample when the drawable size differs from the frame (live resize).
+8. Nit: `PresentWindow` keeps references to a detached layer (`configured_layer`,
+   `Frame::layer`).
+9. Nit: on macOS 13/14, fragment shaders use full fast math, without the Inf/NaN guarantees.
+   Use precise math there unless `AZAHAR_MTL_EXP_FAST_MATH=1` is set.
+10. Docs:
+    - BENCHMARK.md still says shadow rendering uses sirit (also the comment at
+      `t4_shader_compile.cpp:425`).
+    - The Result section at the top stops at the fp32 step.
+    - "Shader creation is synchronous" in the open questions is out of date.
+11. Test gaps: see section 4 of the review.
+    - DPHI, negate, sanitize_mul.
+    - Flow ops with negated references, CALLC/CALLU, MADI/SGEI/SLTI.
+    - Asynchronous vertex shader compilation; error paths; destruction with a backlog.
+    - Surface eviction while draws are queued.
+    - Concurrent shadow rendering compiles.
