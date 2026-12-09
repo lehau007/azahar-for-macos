@@ -187,6 +187,18 @@ ShaderCompileResult CompileFragmentShader(const Instance& instance,
                            !proctex_mip_linear && !metal_output_merger;
     if (use_spirv) {
         const std::vector<u32> spirv = Generator::SPIRV::GenerateFragmentShader(config, profile);
+        if (config.framebuffer.depthmap_enable ==
+            Pica::RasterizerRegs::DepthBuffering::WBuffering) {
+            // The W-buffer division of the sirit generator would be approximate with fast math
+            // (the GLSL generator uses GLSL::MetalPreciseDivide), and the shadow map depth must
+            // be the same in every shader.
+            std::string error;
+            const std::string msl = SpirvToMsl(spirv, ShaderStage::Fragment, &error);
+            if (msl.empty()) {
+                return {.function = {}, .msl = {}, .error = std::move(error)};
+            }
+            return CompileMsl(instance, msl, "main0", MslMath::Precise);
+        }
         return CompileSpirv(instance, spirv, ShaderStage::Fragment);
     }
     return CompileGlsl(instance, Generator::GLSL::GenerateFragmentShader(config, user, profile),

@@ -4,9 +4,18 @@
 
 #pragma once
 
+#include <string_view>
 #include "video_core/shader/generator/pica_fs_config.h"
 
 namespace Pica::Shader::Generator::GLSL {
+
+/// Metal: name of the GLSL helper `float mtl_precise_divide(float mtl_dividend, float
+/// mtl_divisor)` defined by fragment shaders that need a correctly rounded division (W-buffer,
+/// D16 depth output). Metal fragment shaders are compiled with fast math, where the division
+/// operator is approximate; Metal::SpirvToMsl replaces the body of the helper with
+/// precise::divide. A shader whose helper does not survive the translation (inlined by the
+/// SPIR-V optimizer) is compiled without fast math instead.
+constexpr std::string_view MetalPreciseDivide = "mtl_precise_divide";
 
 class FragmentModule {
 public:
@@ -43,8 +52,14 @@ private:
     /// buffer format, matching the software rasterizer bit for bit.
     void WriteMetalOutputMerger();
 
+    /// Metal: the same with int32 math (AZAHAR_MTL_EXP_INT_MERGE).
+    void WriteMetalIntegerOutputMerger();
+
     /// Metal: writes gl_FragDepth truncated to the depth buffer precision like the PICA.
     void WriteMetalDepthOutput();
+
+    /// Metal: true if the shader defines and calls the MetalPreciseDivide helper.
+    bool UsesMetalPreciseDivide() const;
 
     /// Writes the code to emulate PICA min/max blending factors
     void WriteBlending();
@@ -90,10 +105,15 @@ private:
     void DefineProcTexSampler();
     void DefineTexUnitSampler(u32 i);
 
-    /// Metal: TEV combiner with the integer math of the PICA over `inputs`_1..3.
+    /// Metal: TEV combiner with the integer math of the PICA over `inputs`_1..3, computed exactly
+    /// with integer-valued floats. `type` is vec3 or float.
     void AppendMetalCombiner(Pica::TexturingRegs::TevStageConfig::Operation operation,
-                             std::string_view inputs, std::string_view int_type,
-                             std::string_view float_type);
+                             std::string_view inputs, std::string_view type);
+
+    /// Metal: the same with int32 math (AZAHAR_MTL_EXP_INT_MERGE).
+    void AppendMetalIntegerCombiner(Pica::TexturingRegs::TevStageConfig::Operation operation,
+                                    std::string_view inputs, std::string_view int_type,
+                                    std::string_view float_type);
 
     /// Metal: writes the border color / wrap mode emulation of a texture unit and returns the
     /// name of the coordinate its 2D lookup has to use.

@@ -20,6 +20,7 @@
 #include "video_core/pica/shader_setup.h"
 #include "video_core/renderer_metal/mtl_instance.h"
 #include "video_core/renderer_metal/mtl_shader_util.h"
+#include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/metal_experiment.h"
 #include "video_core/shader/generator/shader_gen.h"
@@ -31,6 +32,50 @@ namespace {
 /// MSL version targeted by SPIRV-Cross and the runtime compiler (macOS 13 supports MSL 3.0).
 constexpr u32 MslMajor = 3;
 constexpr u32 MslMinor = 0;
+
+/// Body of the GLSL::MetalPreciseDivide helper as SPIRV-Cross emits it, and its replacement.
+constexpr std::string_view PreciseDivideBody = "return mtl_dividend / mtl_divisor;";
+constexpr std::string_view PreciseDivideCall = "precise::divide(mtl_dividend, mtl_divisor)";
+
+/// Makes the division of the GLSL::MetalPreciseDivide helper correctly rounded in every math
+/// mode. Leaves the source unchanged if the helper is not there.
+void UsePreciseDivide(std::string& msl) {
+    const std::size_t pos = msl.find(PreciseDivideBody);
+    if (pos != std::string::npos) {
+        msl.replace(pos, PreciseDivideBody.size(), fmt::format("return {};", PreciseDivideCall));
+    }
+}
+
+/// Default math mode of the generated shaders of a stage.
+MslMath StageMath(ShaderStage stage) {
+    // Vertex shaders stay precise: positions must be invariant between programs and their
+    // snapping to the PICA sub-pixel grid must match the software rasterizer. Fragment shaders
+    // use fast math: the exact parts (TEV combiners, output merger, depth) are written so that
+    // the optimizations cannot change them, see FragmentModule.
+    static const bool precise_fragment =
+        Pica::Shader::Generator::MetalExperiment("AZAHAR_MTL_EXP_PRECISE_MATH");
+    return stage == ShaderStage::Fragment && !precise_fragment ? MslMath::Fast
+                                                                : MslMath::Precise;
+}
+
+void SetMathMode(MTL::CompileOptions* options, MslMath math) {
+    static const bool fast_everywhere =
+        Pica::Shader::Generator::MetalExperiment("AZAHAR_MTL_EXP_FAST_MATH");
+    if (fast_everywhere || math == MslMath::Precise) {
+        // fastMathEnabled = NO is MTLMathModeSafe with precise math functions.
+        options->setFastMathEnabled(fast_everywhere);
+        return;
+    }
+    if (__builtin_available(macOS 15.0, iOS 18.0, *)) {
+        // Relaxed is Fast without the assumption that Inf and NaN do not occur (lighting and fog
+        // can produce them, and Fast leaves the result of e.g. clamp(NaN) undefined). Division
+        // is approximate in both, hence MetalPreciseDivide.
+        options->setMathMode(MTL::MathModeRelaxed);
+        options->setMathFloatingPointFunctions(MTL::MathFloatingPointFunctionsFast);
+    } else {
+        options->setFastMathEnabled(true);
+    }
+}
 
 // Same limits as the Vulkan backend (vk_shader_util.cpp).
 constexpr TBuiltInResource DefaultTBuiltInResource = {
@@ -375,6 +420,7 @@ std::string SpirvToMsl(std::span<const u32> spirv, ShaderStage stage, std::strin
         if (msl.empty()) {
             SetError(error, "SPIRV-Cross produced no MSL");
         }
+        UsePreciseDivide(msl);
         return msl;
     } catch (const std::exception& e) {
         SetError(error, fmt::format("SPIRV-Cross failed: {}", e.what()));
@@ -383,7 +429,7 @@ std::string SpirvToMsl(std::span<const u32> spirv, ShaderStage stage, std::strin
 }
 
 ShaderCompileResult CompileMsl(const Instance& instance, std::string_view msl,
-                               std::string_view entry_point) {
+                               std::string_view entry_point, MslMath math) {
     ShaderCompileResult result{.function = {}, .msl = std::string{msl}, .error = {}};
     MTL::Device* device = instance.GetDevice();
     if (!device) {
@@ -394,10 +440,7 @@ ShaderCompileResult CompileMsl(const Instance& instance, std::string_view msl,
     AutoreleasePool pool;
     Ref<MTL::CompileOptions> options = Adopt(MTL::CompileOptions::alloc()->init());
     options->setLanguageVersion(MTL::LanguageVersion3_0);
-    // PICA emulation wants IEEE behaviour (NaN/inf handling, no reassociation).
-    static const bool fast_math =
-        Pica::Shader::Generator::MetalExperiment("AZAHAR_MTL_EXP_FAST_MATH");
-    options->setFastMathEnabled(fast_math);
+    SetMathMode(options.get(), math);
     // The vertex generators mark gl_Position invariant.
     options->setPreserveInvariance(true);
 
@@ -424,7 +467,7 @@ ShaderCompileResult CompileSpirv(const Instance& instance, std::span<const u32> 
     if (msl.empty()) {
         return {.function = {}, .msl = {}, .error = std::move(error)};
     }
-    return CompileMsl(instance, msl);
+    return CompileMsl(instance, msl, "main0", StageMath(stage));
 }
 
 ShaderCompileResult CompileGlsl(const Instance& instance, std::string_view glsl,
@@ -438,7 +481,20 @@ ShaderCompileResult CompileGlsl(const Instance& instance, std::string_view glsl,
         // Keep the GLSL source for diagnostics.
         return {.function = {}, .msl = std::string{glsl}, .error = std::move(error)};
     }
-    return CompileSpirv(instance, spirv, stage);
+    const std::string msl = SpirvToMsl(spirv, stage, &error);
+    if (msl.empty()) {
+        return {.function = {}, .msl = {}, .error = std::move(error)};
+    }
+    MslMath math = StageMath(stage);
+    if (math == MslMath::Fast &&
+        glsl.find(Pica::Shader::Generator::GLSL::MetalPreciseDivide) != std::string_view::npos &&
+        msl.find(PreciseDivideCall) == std::string::npos) {
+        // The helper was inlined (SPIR-V optimizer enabled) or not called: without
+        // precise::divide its divisions would be approximate with fast math.
+        LOG_DEBUG(Render, "Fragment shader compiled without fast math (no precise::divide)");
+        math = MslMath::Precise;
+    }
+    return CompileMsl(instance, msl, "main0", math);
 }
 
 // CompileFragmentShader is defined in mtl_pipeline_cache.cpp: sirit (spv_fs_shader_gen.h) uses
