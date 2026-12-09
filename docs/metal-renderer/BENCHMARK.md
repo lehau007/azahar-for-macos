@@ -22,6 +22,14 @@ The causes were measured on 2026-12-01, see [Causes](#causes-measured-2026-12-01
 - With a cold cache both backends stall for over a second. The time goes to Apple's shader
   compiler, not to the emulator.
 
+Optimized on 2026-12-09, see [Exact fp32 combiners and merger](#exact-fp32-combiners-and-merger-2026-12-09):
+
+- The integer TEV combiners and output merger now do the same math with integer-valued fp32
+  numbers, and fragment shaders use fast math (relaxed mode). The results are unchanged bit for
+  bit (exact tests and 18 game frames at 1x and 4x).
+- At 4x the Metal GPU time per frame drops from 2.71 ms to 1.70 ms and the frame rate rises by
+  25%. Metal is now 10% slower than Vulkan at 4x, against 28% slower in the same session before.
+
 ## Unthrottled (median of 3 runs)
 
 A frame is one emulated LCD VBlank (60 per second at 100% speed; this game renders every second
@@ -86,10 +94,15 @@ checked.
 
 | Variable | Effect |
 |---|---|
-| `AZAHAR_MTL_EXP_FAST_MATH=1` | MSL compiled with fast math (default: off). MoltenVK 1.4.1 enables it by default (`MVK_CONFIG_FAST_MATH_ENABLED=2`). |
+| `AZAHAR_MTL_EXP_FAST_MATH=1` | Every MSL shader, vertex shaders included, compiled with `fastMathEnabled`. MoltenVK 1.4.1 enables it by default (`MVK_CONFIG_FAST_MATH_ENABLED=2`). Before 2026-12-09 fast math was off by default; since then fragment shaders use relaxed fast math by default. |
 | `AZAHAR_MTL_EXP_FIXED_MERGER=1` | Fixed-function blending, as in Vulkan, instead of `WriteMetalOutputMerger`. No framebuffer fetch, no depth truncation in the shader. Logic ops other than Clear/Set/Copy/CopyInverted/NoOp are not emulated. |
-| `AZAHAR_MTL_EXP_FLOAT_TEV=1` | Float TEV combiners, as in OpenGL/Vulkan, instead of `AppendMetalCombiner`. The integer version rounds each input and uses integer divisions by 255, which Apple GPUs emulate in software. |
+| `AZAHAR_MTL_EXP_FLOAT_TEV=1` | Float TEV combiners, as in OpenGL/Vulkan, instead of the exact `AppendMetalCombiner`. Not exact. |
 | `AZAHAR_MTL_EXP_MAX_CONCURRENT=1` | `MTLDevice.shouldMaximizeConcurrentCompilation`. The Vulkan backend sets the MoltenVK equivalent. |
+| `AZAHAR_MTL_EXP_INT_MERGE=1` | Added 2026-12-09. The previous int32 implementation of the exact TEV combiners and output merger (`AppendMetalIntegerCombiner`, `WriteMetalIntegerOutputMerger`), which also always reads the destination when blending. Exact. |
+| `AZAHAR_MTL_EXP_PRECISE_MATH=1` | Added 2026-12-09. Fragment shaders compiled without fast math, as before 2026-12-09. |
+
+The measurements of 2026-12-01 below were taken before 2026-12-09, with the int32 TEV and
+merger and without fast math as the default.
 
 ### 4x throughput (median of 3 runs, warm cache)
 
@@ -154,12 +167,75 @@ pipelines):
 - `shouldMaximizeConcurrentCompilation` changes nothing. Shaders are compiled one at a time on
   the emulation thread, so there is no concurrency for it to use.
 
+## Exact fp32 combiners and merger (2026-12-09)
+
+### Change
+
+- `AppendMetalCombiner` and `WriteMetalOutputMerger` compute the PICA 8-bit math with
+  integer-valued fp32 numbers instead of int32. Products and sums are integers below 2^24, exact
+  in fp32 in any order. The truncating division by 255 of an integer 0 <= x <= 130050 is
+  `floor(x * (1.0 / 255.0) + 0.5 / 255.0)`. That form was checked exhaustively, on the CPU and on
+  the GPU in every Metal math mode, and it stays exact with reassociation and FMA contraction.
+  Only the bitwise logic ops still use `uint`.
+- The merger skips the framebuffer fetch when the blend result cannot depend on the
+  destination (both destination factors Zero, no source factor that reads the destination).
+- Fragment shaders are compiled with fast math: `MTLMathModeRelaxed` with fast math functions on
+  macOS 15+, `fastMathEnabled` before. Relaxed keeps Inf and NaN semantics. Vertex shaders stay
+  precise.
+- Depth stays bit-identical to the precise build and the same in every shader:
+  - The depth is computed with an explicit `fma()`.
+  - The W-buffer and D16 divisions go through a helper whose body becomes `precise::divide`
+    (`GLSL::MetalPreciseDivide`). A shader where the helper did not survive translation is
+    compiled precise.
+  - D24 writes the float that follows `q * 2^-24`, which is the correctly rounded
+    `q / (2^24 - 1)` for every q.
+  - Sirit shadow-rendering shaders with W-buffering are compiled precise.
+- New test `Blending of flat colors is exact` (`[t5blend]`): 1280 random blend configurations
+  in 5 color formats over random destination bits, compared exactly. The older blend test uses
+  gradients and a tolerance, so it cannot catch a one-LSB error. The new test fails with
+  `AZAHAR_MTL_EXP_FIXED_MERGER=1`.
+
+### Exactness
+
+- All 116 `[metal]` test cases pass with the default, with `AZAHAR_MTL_EXP_INT_MERGE=1` and with
+  `AZAHAR_MTL_EXP_PRECISE_MATH=1`, with unchanged tolerances.
+- Pokemon Ultra Sun, LCD screenshots every 300 frames up to 5400:
+  - At 1x, all 18 are byte-identical between the int32 implementation, the fp32 one without
+    fast math and the fp32 one with fast math.
+  - At 4x, all 18 LCD screenshots and all 17 present screenshots are identical between int32
+    and fp32 with fast math. These screenshots are 400x480, not the full upscaled image.
+
+### 4x throughput (median of 3 runs, warm cache)
+
+`docs/metal-renderer/ab_exact.sh`, same harness and frames as above. One discarded run per
+configuration first, then the configurations interleaved.
+
+| Configuration | fps | vs. int32 | GPU busy ms/frame | CPU ms/frame | p99.9 ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Metal, int32 (`INT_MERGE=1 PRECISE_MATH=1`, the old default) | 307.1 | | 2.71 | 1.94 | 30.8 | 98.1 |
+| Metal, fp32, no fast math (`PRECISE_MATH=1`) | 370.8 | +21% | 1.95 | 1.84 | 31.3 | 93.9 |
+| Metal, fp32 + fast math (new default) | 384.7 | +25% | 1.70 | 1.82 | 31.6 | 95.5 |
+| Vulkan | 427.3 | +39% | | 1.94 | 19.9 | 44.8 |
+
+- All columns but fps are those of the median run.
+- The machine was busier than on 2026-12-01 (load average 4-5): Vulkan reaches 427 fps instead
+  of 504. Only compare rows of this table with each other.
+- The gap to Vulkan drops from 28% to 10%. With fast math the GPU is busy for 1.70 ms of a
+  2.60 ms frame, so 4x is no longer clearly GPU-bound.
+- The worst frames do not change: about 95 ms against 45 ms for Vulkan, from synchronous shader
+  creation (glslang and SPIRV-Cross, see above).
+
 ## Open questions
 
-- Which of the three accuracy features can be made cheaper without losing exactness. For
-  example: fast math for everything but the parts that need IEEE behaviour, a float TEV that
-  still matches the integer results, fixed-function blending when it is already exact.
-- Images with the experiment toggles were not compared with the default renderer.
+- Fixed-function blending when it is already exact. It may not be worth it: Apple GPUs blend in
+  the shader anyway.
+- Images with the accuracy-reducing experiment toggles (`FAST_MATH`, `FIXED_MERGER`, `FLOAT_TEV`)
+  were not compared with the default renderer.
+- Fast math, risks the tests do not cover:
+  - Projective texture coordinates now use an approximate division.
+  - With fast functions, `fract()` returns 1.0 for tiny negative inputs. This affects wrap
+    emulation and proctex.
+  - macOS 13 and 14 (`fastMathEnabled`, no Inf/NaN guarantee) are untested.
 - Shader creation is synchronous. Asynchronous compilation, a disk cache of MSL or of pipelines,
   or the sirit generator for fragment shaders would remove the warm-cache stalls. Not tried.
 - Vulkan GPU time is not measured.

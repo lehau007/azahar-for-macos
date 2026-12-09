@@ -208,3 +208,14 @@ Phase 4 (in progress):
 - Performance vs Vulkan (`BENCHMARK.md`, `bench.sh`): close at 1x/2x, Metal 31% slower at 4x,
   longer worst frames (90 ms vs 40 ms). Causes not investigated.
 - Open: CiTrace replay (T8) not started.
+- Causes of the 4x gap measured (2026-12-01, `BENCHMARK.md`): fragment shader cost of the
+  integer TEV, the integer output merger and disabled fast math.
+- Done (2026-12-09): exact fp32 TEV combiners and output merger, fast math (relaxed) for
+  fragment shaders with depth kept bit-identical, new exact blending test `[t5blend]`. 4x: +25%,
+  Metal 10% behind Vulkan (was 28%) in the same session; game frames unchanged bit for bit.
+  A/B in one binary with `AZAHAR_MTL_EXP_INT_MERGE=1` / `AZAHAR_MTL_EXP_PRECISE_MATH=1`
+  (`ab_exact.sh`).
+- Next (planned): parallel/asynchronous shader compilation (worker pool, VS and FS together,
+  asynchronous `newLibrary`/`newRenderPipelineState`); deferred encoding on a recording thread
+  with pipeline futures; fewer front-end steps (MSL directly from the generator or function
+  constants for the merger fields); memoryless scratch depth.
