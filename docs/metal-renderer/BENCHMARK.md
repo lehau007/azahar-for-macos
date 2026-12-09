@@ -399,7 +399,8 @@ GPU (busy about 1.48 ms per frame): the time moves into the wait in swap and fps
 
 Before: Metal cold 300-340 fps, worst frame 1.15-1.2 s. The compile totals of the tool now add
 up the time of all workers (6.6-6.8 s `newLibrary`, 8.1 s pipelines cold), not wall time.
-`shouldMaximizeConcurrentCompilation` now halves the worst frame; it is still off by default.
+`shouldMaximizeConcurrentCompilation` now halves the worst frame. It is on by default since
+`a5cbb917c` (`AZAHAR_MTL_EXP_NO_MAX_CONCURRENT=1` turns it off).
 
 ## Open questions
 
