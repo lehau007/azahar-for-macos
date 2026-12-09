@@ -18,6 +18,7 @@
 #include "video_core/renderer_metal/mtl_instance.h"
 #include "video_core/renderer_metal/mtl_rasterizer.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
+#include "video_core/shader/generator/metal_experiment.h"
 #include "video_core/shader/generator/pica_fs_config.h"
 #include "video_core/texture/texture_decode.h"
 
@@ -386,6 +387,17 @@ void RasterizerMetal::SyncDrawState() {
                                     : 0;
     blending.rgb_blend_emulation.Assign(0);
     blending.alpha_blend_emulation.Assign(0);
+    static const bool fixed_merger =
+        Pica::Shader::Generator::MetalExperiment("AZAHAR_MTL_EXP_FIXED_MERGER");
+    if (fixed_merger) {
+        // Experiment: fixed-function blending like the Vulkan backend.
+        blending.blend_enable = output_merger.alphablend_enable;
+        bool rgb_emulation = false;
+        bool alpha_emulation = false;
+        pipeline_cache.QueryBlendEmulation(regs, rgb_emulation, alpha_emulation);
+        blending.rgb_blend_emulation.Assign(rgb_emulation);
+        blending.alpha_blend_emulation.Assign(alpha_emulation);
+    }
 
     const auto& blend_const = output_merger.blend_const;
     blend_color = {blend_const.r / 255.f, blend_const.g / 255.f, blend_const.b / 255.f,

@@ -3,6 +3,8 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <exception>
 #include <memory>
@@ -19,6 +21,7 @@
 #include "video_core/renderer_metal/mtl_instance.h"
 #include "video_core/renderer_metal/mtl_shader_util.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
+#include "video_core/shader/generator/metal_experiment.h"
 #include "video_core/shader/generator/shader_gen.h"
 
 namespace Metal {
@@ -225,7 +228,43 @@ Pica::Shader::Profile MakeShaderProfile(const Instance& instance) {
     };
 }
 
+namespace {
+
+struct AtomicTotals {
+    std::atomic<u64> ns{0};
+    std::atomic<u64> count{0};
+    std::atomic<u64> max_ns{0};
+};
+
+std::array<AtomicTotals, static_cast<std::size_t>(CompileStep::Count)> compile_totals;
+
+u64 NowNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
+
+} // Anonymous namespace
+
+CompileStepTotals GetCompileStepTotals(CompileStep step) {
+    const AtomicTotals& totals = compile_totals[static_cast<std::size_t>(step)];
+    return {totals.ns.load(), totals.count.load(), totals.max_ns.load()};
+}
+
+CompileTimer::CompileTimer(CompileStep step_) : step{step_}, start_ns{NowNs()} {}
+
+CompileTimer::~CompileTimer() {
+    const u64 elapsed = NowNs() - start_ns;
+    AtomicTotals& totals = compile_totals[static_cast<std::size_t>(step)];
+    totals.ns += elapsed;
+    ++totals.count;
+    u64 max = totals.max_ns.load();
+    while (elapsed > max && !totals.max_ns.compare_exchange_weak(max, elapsed)) {
+    }
+}
+
 std::vector<u32> CompileGlslToSpirv(std::string_view glsl, ShaderStage stage, std::string* error) {
+    const CompileTimer timer{CompileStep::Glslang};
     if (!InitializeGlslang()) {
         SetError(error, "Failed to initialize glslang");
         return {};
@@ -279,6 +318,7 @@ std::vector<u32> CompileGlslToSpirv(std::string_view glsl, ShaderStage stage, st
 }
 
 std::string SpirvToMsl(std::span<const u32> spirv, ShaderStage stage, std::string* error) {
+    const CompileTimer timer{CompileStep::SpirvCross};
     if (spirv.empty()) {
         SetError(error, "Empty SPIR-V module");
         return {};
@@ -355,10 +395,13 @@ ShaderCompileResult CompileMsl(const Instance& instance, std::string_view msl,
     Ref<MTL::CompileOptions> options = Adopt(MTL::CompileOptions::alloc()->init());
     options->setLanguageVersion(MTL::LanguageVersion3_0);
     // PICA emulation wants IEEE behaviour (NaN/inf handling, no reassociation).
-    options->setFastMathEnabled(false);
+    static const bool fast_math =
+        Pica::Shader::Generator::MetalExperiment("AZAHAR_MTL_EXP_FAST_MATH");
+    options->setFastMathEnabled(fast_math);
     // The vertex generators mark gl_Position invariant.
     options->setPreserveInvariance(true);
 
+    const CompileTimer timer{CompileStep::MslLibrary};
     NS::Error* error = nullptr;
     Ref<MTL::Library> library =
         Adopt(device->newLibrary(MakeNSString(msl), options.get(), &error));

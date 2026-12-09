@@ -3,12 +3,23 @@
 // Refer to the LICENSE.txt file included.
 
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
+#include "video_core/shader/generator/metal_experiment.h"
 
 namespace Pica::Shader::Generator::GLSL {
 
 namespace {
 /// True for the logic ops whose result depends on the destination color (Metal emulates them
 /// with framebuffer fetch).
+bool UseMetalShaderMerger() {
+    static const bool fixed = MetalExperiment("AZAHAR_MTL_EXP_FIXED_MERGER");
+    return !fixed;
+}
+
+bool UseMetalIntegerTev() {
+    static const bool use_float = MetalExperiment("AZAHAR_MTL_EXP_FLOAT_TEV");
+    return !use_float;
+}
+
 bool LogicOpReadsDest(FramebufferRegs::LogicOp op) {
     using LogicOp = FramebufferRegs::LogicOp;
     switch (op) {
@@ -126,7 +137,7 @@ FragmentModule::FragmentModule(const FSConfig& config_, const UserConfig& user_,
     metal_rgb_blend = config.framebuffer.requested_rgb_blend;
     metal_alpha_blend = config.framebuffer.requested_alpha_blend;
     config.ApplyProfile(profile_);
-    if (profile.is_metal && !config.framebuffer.shadow_rendering) {
+    if (profile.is_metal && !config.framebuffer.shadow_rendering && UseMetalShaderMerger()) {
         // Metal has no logic ops and its fixed-function blending/format conversion rounds where
         // the PICA truncates: the output merger runs in the shader (programmable blending).
         metal_output_merger = true;
@@ -527,7 +538,7 @@ void FragmentModule::WriteTevStage(u32 index) {
         AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
 
         // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
-        if (profile.is_metal) {
+        if (profile.is_metal && UseMetalIntegerTev()) {
             out += fmt::format(";\nvec3 color_output_{} = ", index);
             AppendMetalCombiner(stage.color_op, "color_results", "ivec3", "vec3");
             out += ";\n";
@@ -548,7 +559,7 @@ void FragmentModule::WriteTevStage(u32 index) {
             out += ";\nalpha_results_3 = ";
             AppendAlphaModifier(stage.alpha_modifier3, stage.alpha_source3, index);
 
-            if (profile.is_metal) {
+            if (profile.is_metal && UseMetalIntegerTev()) {
                 out += fmt::format(";\nfloat alpha_output_{} = ", index);
                 AppendMetalCombiner(stage.alpha_op, "alpha_results", "int", "float");
                 out += ";\n";

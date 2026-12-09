@@ -2,6 +2,8 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
+#include <mutex>
 #include <thread>
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -57,7 +59,28 @@ bool IsPassCompatible(const MTL::RenderPassDescriptor* active,
            IsAttachmentCompatible(active->stencilAttachment(), requested->stencilAttachment());
 }
 
+std::mutex gpu_time_mutex;
+double gpu_busy_seconds = 0.0;
+double gpu_last_end = 0.0;
+
+/// Adds the GPU interval of a completed command buffer, minus its overlap with earlier ones.
+void AccountGpuTime(MTL::CommandBuffer* buffer) {
+    const double start = buffer->GPUStartTime();
+    const double end = buffer->GPUEndTime();
+    if (end <= start) {
+        return;
+    }
+    std::scoped_lock lock{gpu_time_mutex};
+    gpu_busy_seconds += std::max(0.0, end - std::max(start, gpu_last_end));
+    gpu_last_end = std::max(gpu_last_end, end);
+}
+
 } // Anonymous namespace
+
+double GpuBusySeconds() {
+    std::scoped_lock lock{gpu_time_mutex};
+    return gpu_busy_seconds;
+}
 
 Scheduler::Scheduler(const Instance& instance_) : instance{instance_} {
     ASSERT_MSG(instance.IsValid(), "Metal scheduler requires a valid instance");
@@ -172,6 +195,7 @@ void Scheduler::SubmitExecution() {
     cmdbuf->encodeSignalEvent(timeline.get(), signal_value);
     cmdbuf->addCompletedHandler([signal_value](MTL::CommandBuffer* buffer) {
         AutoreleasePool handler_pool;
+        AccountGpuTime(buffer);
         if (buffer->status() != MTL::CommandBufferStatusError) {
             return;
         }

@@ -4,6 +4,7 @@
 
 #include "common/logging/log.h"
 #include "video_core/renderer_metal/mtl_instance.h"
+#include "video_core/shader/generator/metal_experiment.h"
 
 namespace Metal {
 
@@ -13,6 +14,9 @@ Instance::Instance() {
     if (!device) {
         LOG_CRITICAL(Render, "No Metal device available");
         return;
+    }
+    if (Pica::Shader::Generator::MetalExperiment("AZAHAR_MTL_EXP_MAX_CONCURRENT")) {
+        device->setShouldMaximizeConcurrentCompilation(true);
     }
     queue = Adopt(device->newCommandQueue());
     if (!queue) {

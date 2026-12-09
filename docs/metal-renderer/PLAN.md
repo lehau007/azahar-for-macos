@@ -205,4 +205,6 @@ Phase 4 (in progress):
 - OPEN: frame 2400, the Poke Ball held by the professor is red on Metal and pale pink on software
   (G/B about 80 higher; filtering does not change it). Not yet traced to a draw call; which one
   is right is unverified. Frame 300 (title screen) also keeps 1.1% differing pixels.
+- Performance vs Vulkan (`BENCHMARK.md`, `bench.sh`): close at 1x/2x, Metal 31% slower at 4x,
+  longer worst frames (90 ms vs 40 ms). Causes not investigated.
 - Open: CiTrace replay (T8) not started.

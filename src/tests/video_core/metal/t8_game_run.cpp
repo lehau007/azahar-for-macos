@@ -7,12 +7,20 @@
 // the same arguments and compare the images.
 //
 //   METAL_GAME_ROM=<path> METAL_GAME_USER=<empty dir> METAL_GAME_OUT=<dir> \
-//   [METAL_GAME_API=metal|software] [METAL_GAME_FRAMES=1800] [METAL_GAME_SHOT_EVERY=300] \
-//   [METAL_GAME_SCALE=1] [METAL_GAME_NEAREST=1] ./bin/Release/tests "Run a game headless"
+//   [METAL_GAME_API=metal|software|vulkan] [METAL_GAME_FRAMES=1800] [METAL_GAME_SHOT_EVERY=300] \
+//   [METAL_GAME_SCALE=1] [METAL_GAME_NEAREST=1] [METAL_GAME_PRESENT=800x960] \
+//   [METAL_GAME_WINDOW=1] [METAL_GAME_BENCH=1] [METAL_GAME_WARMUP=300] [METAL_GAME_LIMIT=0] ./bin/Release/tests "Run a game headless"
+//
+// METAL_GAME_PRESENT presents every frame to a CAMetalLayer of that size (without it Vulkan
+// cannot run, and Metal skips presentation). METAL_GAME_WINDOW=1 shows the layer in a window; an
+// unattached layer is limited to the display refresh rate.
+// METAL_GAME_BENCH takes no screenshots or readbacks and reports frame time statistics for the
+// frames after METAL_GAME_WARMUP. Vulkan needs libMoltenVK.dylib on DYLD_LIBRARY_PATH.
 //
 // METAL_GAME_USER keeps saves, NAND and logs away from the real user directory.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -20,10 +28,15 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <lodepng.h>
+#include <objc/message.h>
+#include <sys/resource.h>
 #include "common/color.h"
 #include "common/common_paths.h"
 #include "common/file_util.h"
@@ -31,16 +44,21 @@
 #include "common/param_package.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/core_timing.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/frontend/input.h"
 #include "core/hle/service/service.h"
 #include "core/memory.h"
+#include "core/perf_stats.h"
 #include "tests/video_core/metal/harness.h"
 #include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
+#include "video_core/renderer_metal/mtl_common.h"
+#include "video_core/renderer_metal/mtl_scheduler.h"
+#include "video_core/renderer_metal/mtl_shader_util.h"
 
 namespace {
 
@@ -63,6 +81,115 @@ public:
 std::string Env(const char* name, const std::string& fallback = {}) {
     const char* value = std::getenv(name);
     return value && *value ? std::string{value} : fallback;
+}
+
+template <typename Result = id, typename... Args>
+Result Send(void* object, const char* selector, Args... args) {
+    return reinterpret_cast<Result (*)(void*, SEL, Args...)>(objc_msgSend)(
+        object, sel_registerName(selector), args...);
+}
+
+/// Window backed by a CAMetalLayer, so that Metal and Vulkan (MoltenVK) both run their whole
+/// presentation path. With `on_screen` the layer is shown in an AppKit window; without it the
+/// layer is attached to nothing, and macOS then limits presents to the display refresh rate.
+class LayerWindow final : public Frontend::EmuWindow {
+public:
+    LayerWindow(u32 width, u32 height, bool on_screen)
+        : layer{Metal::Retain(CA::MetalLayer::layer())} {
+        // MoltenVK derives the swapchain extent from the layer bounds.
+        const CGRect bounds{{0, 0}, {static_cast<CGFloat>(width), static_cast<CGFloat>(height)}};
+        Send<void>(layer.get(), "setBounds:", bounds);
+        layer->setDrawableSize(bounds.size);
+        if (on_screen) {
+            Show(bounds);
+        }
+        window_info.type = Frontend::WindowSystemType::MacOS;
+        window_info.render_surface = layer.get();
+        UpdateCurrentFramebufferLayout(width, height);
+    }
+
+    ~LayerWindow() override {
+        if (window) {
+            Send<void>(window, "close");
+        }
+    }
+
+    void PollEvents() override {
+        if (window) {
+            while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true) ==
+                   kCFRunLoopRunHandledSource) {
+            }
+        }
+    }
+
+private:
+    void Show(const CGRect& bounds) {
+        REQUIRE(dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_NOW) != nullptr);
+        id app = Send(objc_getClass("NSApplication"), "sharedApplication");
+        // NSApplicationActivationPolicyAccessory: no Dock icon or menu bar.
+        Send<BOOL>(app, "setActivationPolicy:", static_cast<long>(1));
+        Send<void>(app, "finishLaunching");
+        // Titled window, buffered backing store. One point per pixel.
+        window = Send(Send(objc_getClass("NSWindow"), "alloc"),
+                      "initWithContentRect:styleMask:backing:defer:", bounds,
+                      static_cast<unsigned long>(1), static_cast<unsigned long>(2),
+                      static_cast<BOOL>(NO));
+        REQUIRE(window != nullptr);
+        Send<void>(window, "setReleasedWhenClosed:", static_cast<BOOL>(NO));
+        id view = Send(window, "contentView");
+        Send<void>(view, "setLayer:", static_cast<void*>(layer.get()));
+        Send<void>(view, "setWantsLayer:", static_cast<BOOL>(YES));
+        Send<void>(window, "center");
+        Send<void>(window, "orderFrontRegardless");
+        PollEvents();
+    }
+
+    Metal::Ref<CA::MetalLayer> layer;
+    id window{};
+};
+
+/// User + system CPU time of the whole process, in seconds.
+double CpuSeconds() {
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    const auto seconds = [](const timeval& time) { return time.tv_sec + time.tv_usec * 1e-6; };
+    return seconds(usage.ru_utime) + seconds(usage.ru_stime);
+}
+
+constexpr std::array<std::pair<Metal::CompileStep, const char*>, 4> COMPILE_STEPS{{
+    {Metal::CompileStep::Glslang, "glslang"},
+    {Metal::CompileStep::SpirvCross, "SPIRV-Cross"},
+    {Metal::CompileStep::MslLibrary, "newLibrary"},
+    {Metal::CompileStep::Pipeline, "newRenderPipelineState"},
+}};
+
+/// Time spent so far creating Metal shaders and pipelines, in milliseconds (all steps).
+double CompileMs() {
+    u64 ns = 0;
+    for (const auto& [step, name] : COMPILE_STEPS) {
+        ns += Metal::GetCompileStepTotals(step).ns;
+    }
+    return ns * 1e-6;
+}
+
+void ReportFrameTimes(const std::string& api_name, std::vector<double> times_ms) {
+    std::sort(times_ms.begin(), times_ms.end());
+    double total = 0.0;
+    for (const double time : times_ms) {
+        total += time;
+    }
+    const auto percentile = [&](double p) {
+        return times_ms[static_cast<std::size_t>(p * (times_ms.size() - 1))];
+    };
+    const auto over = [&](double limit) {
+        return std::count_if(times_ms.begin(), times_ms.end(),
+                             [&](double time) { return time > limit; });
+    };
+    fmt::print("{}: bench {} frames, {:.2f} fps, mean {:.3f} ms, p50 {:.3f}, p95 {:.3f}, "
+               "p99 {:.3f}, p99.9 {:.3f}, max {:.1f}, >20ms {}, >33.3ms {}, >100ms {}\n",
+               api_name, times_ms.size(), times_ms.size() * 1000.0 / total,
+               total / times_ms.size(), percentile(0.5), percentile(0.95), percentile(0.99),
+               percentile(0.999), times_ms.back(), over(20.0), over(33.3), over(100.0));
 }
 
 constexpr u32 IMAGE_WIDTH = 400;
@@ -142,8 +269,13 @@ TEST_CASE("Run a game headless", "[.game]") {
     const u64 frames = std::stoull(Env("METAL_GAME_FRAMES", "1800"));
     const u64 shot_every = std::stoull(Env("METAL_GAME_SHOT_EVERY", "300"));
     const u32 scale = static_cast<u32>(std::stoul(Env("METAL_GAME_SCALE", "1")));
-    REQUIRE((api_name == "metal" || api_name == "software"));
+    REQUIRE((api_name == "metal" || api_name == "software" || api_name == "vulkan"));
     const bool metal = api_name == "metal";
+    const std::string present = Env("METAL_GAME_PRESENT");
+    const bool bench = Env("METAL_GAME_BENCH") == "1";
+    const u64 warmup = std::stoull(Env("METAL_GAME_WARMUP", "300"));
+    REQUIRE((api_name != "vulkan" || !present.empty()));
+    REQUIRE((!bench || warmup < frames));
     std::filesystem::create_directories(out);
 
     // Redirect through the XDG variables (SetUserPath(path) leaves some path entries unset).
@@ -159,13 +291,16 @@ TEST_CASE("Run a game headless", "[.game]") {
     Common::Log::Start();
 
     auto& values = Settings::values;
-    values.graphics_api = metal ? Settings::GraphicsAPI::Metal : Settings::GraphicsAPI::Software;
+    values.graphics_api = metal                  ? Settings::GraphicsAPI::Metal
+                          : api_name == "vulkan" ? Settings::GraphicsAPI::Vulkan
+                                                 : Settings::GraphicsAPI::Software;
     values.resolution_factor = scale;
     // The software rasterizer does not filter textures: force the same for a closer comparison.
     if (Env("METAL_GAME_NEAREST") == "1") {
         values.texture_sampling = Settings::TextureSampling::NearestNeighbor;
     }
-    values.frame_limit = 0;
+    // 0 = as fast as possible; 100 = normal play speed.
+    values.frame_limit = std::stod(Env("METAL_GAME_LIMIT", "0"));
     values.use_vsync = false;
     values.use_disk_shader_cache = false;
     // Reproducible runs: file I/O must not complete at host-dependent emulated times.
@@ -188,8 +323,17 @@ TEST_CASE("Run a game headless", "[.game]") {
 
     auto& system = Core::System::GetInstance();
     Frontend::RegisterDefaultApplets(system);
-    MetalTest::HeadlessWindow window;
-    const auto load_result = system.Load(window, rom);
+    std::shared_ptr<Frontend::EmuWindow> window; // deletes through the derived type
+    if (present.empty()) {
+        window = std::make_shared<MetalTest::HeadlessWindow>();
+    } else {
+        const auto separator = present.find('x');
+        REQUIRE(separator != std::string::npos);
+        window = std::make_shared<LayerWindow>(std::stoul(present.substr(0, separator)),
+                                               std::stoul(present.substr(separator + 1)),
+                                               Env("METAL_GAME_WINDOW") == "1");
+    }
+    const auto load_result = system.Load(*window, rom);
     INFO("load result " << static_cast<u32>(load_result));
     REQUIRE(load_result == Core::System::ResultStatus::Success);
 
@@ -208,6 +352,17 @@ TEST_CASE("Run a game headless", "[.game]") {
     std::atomic<bool> screenshot_done{false};
     u64 screenshot_frame = 0;
 
+    std::vector<double> frame_times_ms;
+    frame_times_ms.reserve(bench ? frames : 0);
+    bool measuring = false;
+    double cpu_start = 0.0;
+    double gpu_start = 0.0;
+    std::vector<double> frame_compile_ms;
+    frame_compile_ms.reserve(bench ? frames : 0);
+    double compile_mark = 0.0;
+    std::array<Metal::CompileStepTotals, COMPILE_STEPS.size()> compile_start{};
+    u64 measure_start_frame = 0;
+
     while (status == Core::System::ResultStatus::Success) {
         status = system.RunLoop();
         const u64 frame = system.GPU().Renderer().GetCurrentFrame();
@@ -215,8 +370,14 @@ TEST_CASE("Run a game headless", "[.game]") {
             continue;
         }
         const auto now = Clock::now();
-        slowest_ms = std::max(
-            slowest_ms, std::chrono::duration<double, std::milli>(now - frame_start).count());
+        const double frame_ms = std::chrono::duration<double, std::milli>(now - frame_start).count();
+        slowest_ms = std::max(slowest_ms, frame_ms);
+        if (measuring) {
+            frame_times_ms.push_back(frame_ms);
+            const double compile_now = CompileMs();
+            frame_compile_ms.push_back(compile_now - compile_mark);
+            compile_mark = compile_now;
+        }
         frame_start = now;
         last_frame = frame;
 
@@ -232,7 +393,18 @@ TEST_CASE("Run a game headless", "[.game]") {
             SavePng(out / fmt::format("{}_{:06}_present.png", api_name, screenshot_frame),
                     screenshot);
         }
-        if (frame >= next_shot) {
+        if (bench && !measuring && frame >= warmup) {
+            measuring = true;
+            measure_start_frame = frame;
+            cpu_start = CpuSeconds();
+            gpu_start = Metal::GpuBusySeconds();
+            compile_mark = CompileMs();
+            for (std::size_t i = 0; i < COMPILE_STEPS.size(); ++i) {
+                compile_start[i] = Metal::GetCompileStepTotals(COMPILE_STEPS[i].first);
+            }
+            system.perf_stats->GetAndResetStats(system.CoreTiming().GetGlobalTimeUs());
+        }
+        if (!bench && frame >= next_shot) {
             system.GPU().Renderer().Rasterizer()->FlushAll();
             SavePng(out / fmt::format("{}_{:06}_lcd.png", api_name, frame), ReadLcds(system));
             if (metal) {
@@ -257,6 +429,50 @@ TEST_CASE("Run a game headless", "[.game]") {
     const double total = std::chrono::duration<double>(Clock::now() - start).count();
     fmt::print("{}: {} frames in {:.1f} s ({:.1f} fps average)\n", api_name, last_frame, total,
                last_frame / total);
+    if (measuring && !frame_times_ms.empty()) {
+        const double cpu = CpuSeconds() - cpu_start;
+        const auto stats =
+            system.perf_stats->GetAndResetStats(system.CoreTiming().GetGlobalTimeUs());
+        const u64 measured = last_frame - measure_start_frame;
+        std::string csv = "frame,ms,compile_ms\n";
+        for (std::size_t i = 0; i < frame_times_ms.size(); ++i) {
+            csv += fmt::format("{},{:.4f},{:.4f}\n", measure_start_frame + i + 1, frame_times_ms[i],
+                               frame_compile_ms[i]);
+        }
+        FileUtil::WriteStringToFile(true, (out / (api_name + "_frametimes.csv")).string(), csv);
+        ReportFrameTimes(api_name, frame_times_ms);
+        fmt::print("{}: game {:.2f} fps, speed {:.0f}%, per frame: gpu emulation {:.3f} ms, "
+                   "swap {:.3f} ms, process CPU {:.3f} ms\n",
+                   api_name, stats.game_fps, stats.emulation_speed * 100.0, stats.time_gpu * 1000.0,
+                   stats.time_swap * 1000.0, cpu * 1000.0 / measured);
+        if (metal) {
+            // The last one or two command buffers may still be running: negligible over
+            // thousands of frames.
+            fmt::print("{}: Metal GPU busy {:.3f} ms per frame\n", api_name,
+                       (Metal::GpuBusySeconds() - gpu_start) * 1000.0 / measured);
+            for (std::size_t i = 0; i < COMPILE_STEPS.size(); ++i) {
+                const auto now = Metal::GetCompileStepTotals(COMPILE_STEPS[i].first);
+                fmt::print("{}: compile {} {} calls, {:.1f} ms total, slowest call (whole run) "
+                           "{:.1f} ms\n",
+                           api_name, COMPILE_STEPS[i].second, now.count - compile_start[i].count,
+                           (now.ns - compile_start[i].ns) * 1e-6, now.max_ns * 1e-6);
+            }
+            // Frames over 33.3 ms: how much of them is shader/pipeline creation.
+            double slow_ms = 0.0;
+            double slow_compile_ms = 0.0;
+            std::size_t slow = 0;
+            for (std::size_t i = 0; i < frame_times_ms.size(); ++i) {
+                if (frame_times_ms[i] > 33.3) {
+                    ++slow;
+                    slow_ms += frame_times_ms[i];
+                    slow_compile_ms += frame_compile_ms[i];
+                }
+            }
+            fmt::print("{}: {} frames > 33.3 ms: {:.1f} ms in total, {:.1f} ms of it creating "
+                       "shaders and pipelines\n",
+                       api_name, slow, slow_ms, slow_compile_ms);
+        }
+    }
     INFO("final status " << static_cast<u32>(status));
     CHECK(status == Core::System::ResultStatus::Success);
     system.Shutdown();

@@ -487,6 +487,7 @@ Ref<MTL::RenderPipelineState> PipelineCache::BuildRenderPipeline(const Shader& v
         attribute->setBufferIndex(ShaderBinding::VertexBufferBase + attr.binding);
     }
 
+    const CompileTimer timer{CompileStep::Pipeline};
     NS::Error* error = nullptr;
     Ref<MTL::RenderPipelineState> pipeline =
         Adopt(instance.GetDevice()->newRenderPipelineState(desc.get(), &error));

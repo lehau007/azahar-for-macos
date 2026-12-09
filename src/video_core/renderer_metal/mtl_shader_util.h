@@ -180,4 +180,35 @@ struct ShaderCompileResult {
 [[nodiscard]] ShaderCompileResult CompileTrivialVertexShader(const Instance& instance,
                                                              bool use_clip_planes);
 
+/// Steps of shader and pipeline creation timed by CompileTimer (performance investigation).
+enum class CompileStep : u32 {
+    Glslang,     ///< GLSL to SPIR-V
+    SpirvCross,  ///< SPIR-V to MSL
+    MslLibrary,  ///< MTLDevice newLibrary (MSL front end, macOS shader cache lookup)
+    Pipeline,    ///< MTLDevice newRenderPipelineState
+    Count,
+};
+
+/// Process-wide totals of a CompileStep: time in nanoseconds, number of calls, slowest call.
+struct CompileStepTotals {
+    u64 ns;
+    u64 count;
+    u64 max_ns;
+};
+
+[[nodiscard]] CompileStepTotals GetCompileStepTotals(CompileStep step);
+
+/// Adds the lifetime of the object to the totals of `step`.
+class CompileTimer {
+public:
+    explicit CompileTimer(CompileStep step);
+    ~CompileTimer();
+    CompileTimer(const CompileTimer&) = delete;
+    CompileTimer& operator=(const CompileTimer&) = delete;
+
+private:
+    CompileStep step;
+    u64 start_ns;
+};
+
 } // namespace Metal

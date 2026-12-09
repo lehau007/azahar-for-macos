@@ -15,6 +15,10 @@ namespace Metal {
 
 class Instance;
 
+/// Total GPU time, in seconds, of every Metal command buffer completed so far in the process.
+/// Overlapping command buffers are counted once (union of their GPU start/end intervals).
+[[nodiscard]] double GpuBusySeconds();
+
 /// Records work into Metal command buffers and tracks GPU progress with monotonically
 /// increasing ticks (backed by an MTL::SharedEvent).
 ///
