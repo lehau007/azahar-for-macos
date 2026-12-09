@@ -75,6 +75,8 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     shader/generator/glsl_shader_gen.cpp
     shader/generator/glsl_shader_gen.h
     shader/generator/metal_experiment.h
+    shader/generator/msl_prelude.cpp
+    shader/generator/msl_prelude.h
     shader/generator/pica_fs_config.cpp
     shader/generator/pica_fs_config.h
     shader/generator/profile.h

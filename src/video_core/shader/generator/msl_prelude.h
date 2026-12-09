@@ -1,0 +1,37 @@
+// Copyright Azahar Emulator Project
+// Licensed under GPLv2 or any later version
+// Refer to the misc/licenses/gplv2.txt file included.
+
+#pragma once
+
+#include <string>
+#include <string_view>
+
+namespace Pica::Shader::Generator::MSL {
+
+/**
+ * Metal: the GLSL generators can write Metal Shading Language directly (no glslang and no
+ * SPIRV-Cross, see Metal::CompileFragmentShader). They keep their GLSL statements and wrap them:
+ *  - the prelude defines, in namespace `glsl`, the GLSL names the statements use (vec4, ivec2,
+ *    min, mix, texelFetch, textureLod, ...). Each one does exactly what the code SPIRV-Cross
+ *    used to emit for it did: GLSL min/max/clamp on floats are fast::min/max/clamp,
+ *    normalize is fast::normalize, mix with a boolean selector is select(), integer % is the
+ *    SPIR-V OpSMod (smod), the samplers are texture + sampler pairs, etc. Names the prelude does
+ *    not define (round, floor, dot, fma, ...) are the Metal functions, like in SPIRV-Cross
+ *    output;
+ *  - MSL has no mutable program scope variables and functions cannot see resources as globals,
+ *    so the GLSL globals, inputs, outputs and resources become members of a struct declared in
+ *    namespace glsl, whose member functions are the GLSL functions. The entry point `main0`
+ *    declares the Metal interface with the resource indices, attribute indices and
+ *    [[user(locnN)]] names SPIRV-Cross used, fills the struct, calls its `shader_main` and
+ *    returns the outputs;
+ *  - uniform blocks keep the std140 layout uploaded by the renderer (the struct declarations
+ *    are the ones SPIRV-Cross emitted). Members of anonymous GLSL blocks are macros naming the
+ *    member of the block reference.
+ */
+std::string_view Prelude();
+
+/// True if `source` contains `name` as a whole identifier.
+bool UsesIdentifier(std::string_view source, std::string_view name);
+
+} // namespace Pica::Shader::Generator::MSL

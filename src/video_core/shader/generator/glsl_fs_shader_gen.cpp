@@ -4,6 +4,7 @@
 
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/metal_experiment.h"
+#include "video_core/shader/generator/msl_prelude.h"
 
 namespace Pica::Shader::Generator::GLSL {
 
@@ -176,8 +177,9 @@ layout (binding = 2, std140) uniform fs_data {
 )";
 
 FragmentModule::FragmentModule(const FSConfig& config_, const UserConfig& user_,
-                               const Profile& profile_)
-    : config{config_}, user{user_}, profile{profile_} {
+                               const Profile& profile_, bool msl_)
+    : config{config_}, user{user_}, profile{profile_}, msl{msl_} {
+    ASSERT(!msl || (profile.is_metal && !config.framebuffer.shadow_rendering));
     metal_rgb_blend = config.framebuffer.requested_rgb_blend;
     metal_alpha_blend = config.framebuffer.requested_alpha_blend;
     config.ApplyProfile(profile_);
@@ -196,11 +198,15 @@ FragmentModule::FragmentModule(const FSConfig& config_, const UserConfig& user_,
     }
     out.reserve(RESERVE_SIZE);
     DefineExtensions();
-    DefineInterface();
-    if (profile.is_vulkan) {
-        DefineBindingsVK();
+    if (msl) {
+        // Interface and bindings: see WrapMsl.
     } else {
-        DefineBindingsGL();
+        DefineInterface();
+        if (profile.is_vulkan) {
+            DefineBindingsVK();
+        } else {
+            DefineBindingsGL();
+        }
     }
     DefineHelpers();
     DefineShadowHelpers();
@@ -214,10 +220,227 @@ FragmentModule::FragmentModule(const FSConfig& config_, const UserConfig& user_,
 FragmentModule::~FragmentModule() = default;
 
 std::string FragmentModule::Generate() {
+    WriteMain();
+    if (msl) {
+        return WrapMsl();
+    }
+    return out;
+}
+
+
+namespace {
+
+/// MSL: the fs_data uniform block with the std140 layout of FSUniformBlockDef (as SPIRV-Cross
+/// declared it: spot_direction is followed by a float in its std140 padding).
+constexpr std::string_view MslLightSrcDef = R"(
+struct LightSrc {
+    float3 specular_0;
+    float3 specular_1;
+    float3 diffuse;
+    float3 ambient;
+    float3 position;
+    packed_float3 spot_direction;
+    float dist_atten_bias;
+    float dist_atten_scale;
+};
+static_assert(sizeof(LightSrc) == 112, "LightSrc layout");
+)";
+
+struct MslUniform {
+    std::string_view type;
+    std::string_view name;
+    std::string_view array;
+};
+
+constexpr std::array<MslUniform, 30> MslFSUniforms{{
+    {"int", "framebuffer_scale", ""},
+    {"int", "alphatest_ref", ""},
+    {"float", "depth_scale", ""},
+    {"float", "depth_offset", ""},
+    {"float", "shadow_bias_constant", ""},
+    {"float", "shadow_bias_linear", ""},
+    {"int", "scissor_x1", ""},
+    {"int", "scissor_y1", ""},
+    {"int", "scissor_x2", ""},
+    {"int", "scissor_y2", ""},
+    {"int", "fog_lut_offset", ""},
+    {"int", "proctex_noise_lut_offset", ""},
+    {"int", "proctex_color_map_offset", ""},
+    {"int", "proctex_alpha_map_offset", ""},
+    {"int", "proctex_lut_offset", ""},
+    {"int", "proctex_diff_lut_offset", ""},
+    {"float", "proctex_bias", ""},
+    {"int", "shadow_texture_bias", ""},
+    {"int4", "lighting_lut_offset", "[6]"},
+    {"float3", "fog_color", ""},
+    {"float2", "proctex_noise_f", ""},
+    {"float2", "proctex_noise_a", ""},
+    {"float2", "proctex_noise_p", ""},
+    {"float3", "lighting_global_ambient", ""},
+    {"LightSrc", "light_src", "[8]"},
+    {"float4", "const_color", "[6]"},
+    {"float4", "tev_combiner_buffer_color", ""},
+    {"float3", "tex_lod_bias", ""},
+    {"float4", "tex_border_color", "[3]"},
+    {"float4", "blend_color", ""},
+}};
+
+/// MSL: fragment shader inputs, as the vertex shader outputs them.
+struct MslInput {
+    std::string_view glsl_type;
+    std::string_view msl_type;
+    std::string_view name;
+    Semantic location;
+};
+
+constexpr std::array<MslInput, 7> MslFSInputs{{
+    {"vec4", "float4", "primary_color", Semantic::Color},
+    {"vec2", "float2", "texcoord0", Semantic::Texcoord0},
+    {"vec2", "float2", "texcoord1", Semantic::Texcoord1},
+    {"vec2", "float2", "texcoord2", Semantic::Texcoord2},
+    {"float", "float", "texcoord0_w", Semantic::Texcoord0_W},
+    {"vec4", "float4", "normquat", Semantic::Normquat},
+    {"vec3", "float3", "view", Semantic::View},
+}};
+
+} // Anonymous namespace
+
+std::string FragmentModule::WrapMsl() {
+    ASSERT(!use_fragment_shader_barycentric && !use_fragment_shader_interlock);
+    const std::string body = std::move(out);
+    const auto uses = [&body](std::string_view name) { return MSL::UsesIdentifier(body, name); };
+
+    // Members of the shader struct initialized by the entry point, in declaration order, and the
+    // entry point parameters (same indices as the SPIRV-Cross translation of the GLSL shader,
+    // see the binding table in renderer_metal/mtl_shader_util.h).
+    std::string members;
+    std::string init;
+    std::string params;
+    const auto add_member = [&](std::string_view decl, std::string_view value) {
+        members += fmt::format("{}\n", decl);
+        init += fmt::format("{}{}", init.empty() ? "" : ", ", value);
+    };
+    const auto add_param = [&](std::string_view param) {
+        params += fmt::format("{}{}", params.empty() ? "" : ", ", param);
+    };
+    const auto add_sampler = [&](std::string_view type, std::string_view texture_type,
+                                 std::string_view name, u32 index) {
+        add_member(fmt::format("{} {};", type, name), fmt::format("{{{0}, {0}Smplr}}", name));
+        add_param(fmt::format("{} {} [[texture({})]]", texture_type, name, index));
+        add_param(fmt::format("sampler {}Smplr [[sampler({})]]", name, index));
+    };
+
+    bool uses_uniforms = false;
+    std::string uniform_struct = "\nstruct fs_data {\n";
+    std::string uniform_macros;
+    for (const MslUniform& uniform : MslFSUniforms) {
+        uniform_struct += fmt::format("    {} {}{};\n", uniform.type, uniform.name, uniform.array);
+        uniform_macros += fmt::format("#define {0} fs_uniforms.{0}\n", uniform.name);
+        uses_uniforms |= uses(uniform.name);
+    }
+    uniform_struct += "};\nstatic_assert(sizeof(fs_data) == 0x530, \"fs_data layout\");\n";
+    if (uses_uniforms) {
+        add_member("constant fs_data& fs_uniforms;", "fs_uniforms");
+        add_param("constant fs_data& fs_uniforms [[buffer(2)]]");
+    }
+
+    if (uses("tex0")) {
+        switch (config.texture.texture0_type.Value()) {
+        case TextureType::Shadow2D:
+            add_member("usampler2D tex0;", "tex0");
+            add_param("texture2d<uint> tex0 [[texture(0)]]");
+            break;
+        case TextureType::ShadowCube:
+            // Faces px, nx, py, ny, pz, nz at texture(0..5).
+            add_member("array<usampler2D, 6> tex0;", "tex0");
+            add_param("array<texture2d<uint>, 6> tex0 [[texture(0)]]");
+            break;
+        case TextureType::TextureCube:
+            add_sampler("samplerCube", "texturecube<float>", "tex0", 0);
+            break;
+        default:
+            add_sampler("sampler2D", "texture2d<float>", "tex0", 0);
+            break;
+        }
+    }
+    if (uses("tex1")) {
+        add_sampler("sampler2D", "texture2d<float>", "tex1", 6);
+    }
+    if (uses("tex2")) {
+        add_sampler("sampler2D", "texture2d<float>", "tex2", 7);
+    }
+    if (uses("tex_normal")) {
+        add_sampler("sampler2D", "texture2d<float>", "tex_normal", 9);
+    }
+    constexpr std::array<std::pair<std::string_view, u32>, 3> luts{{
+        {"texture_buffer_lut_lf", 11},
+        {"texture_buffer_lut_rg", 12},
+        {"texture_buffer_lut_rgba", 13},
+    }};
+    for (const auto& [name, index] : luts) {
+        if (uses(name)) {
+            add_member(fmt::format("samplerBuffer {};", name), name);
+            add_param(fmt::format("texture_buffer<float> {} [[texture({})]]", name, index));
+        }
+    }
+    if (uses("fb_color")) {
+        add_member("vec4 fb_color;", "fb_color");
+        add_param("float4 fb_color [[color(0)]]");
+    }
+    std::string inputs;
+    for (const MslInput& input : MslFSInputs) {
+        if (uses(input.name)) {
+            add_member(fmt::format("{} {};", input.glsl_type, input.name),
+                       fmt::format("in.{}", input.name));
+            inputs += fmt::format("    {} {} [[user(locn{})]];\n", input.msl_type, input.name,
+                                  static_cast<u32>(input.location));
+        }
+    }
+    if (uses("gl_FragCoord")) {
+        add_member("vec4 gl_FragCoord;", "gl_FragCoord");
+        add_param("float4 gl_FragCoord [[position]]");
+    }
+    const bool writes_depth = uses("gl_FragDepth");
+
+    std::string result{MSL::Prelude()};
+    result += MslLightSrcDef;
+    result += uniform_struct;
+    result += "\nnamespace glsl {\n\n";
+    result += uniform_macros;
+    result += "\nstruct FragmentShader {\n";
+    result += members;
+    result += "vec4 color = {};\nfloat gl_FragDepth = {};\n";
+    result += body;
+    result += "\n};\n\n} // namespace glsl\n\n";
+    result += "struct main0_out {\n    float4 color [[color(0)]];\n";
+    if (writes_depth) {
+        result += "    float gl_FragDepth [[depth(any)]];\n";
+    }
+    result += "};\n\n";
+    if (!inputs.empty()) {
+        result += fmt::format("struct main0_in {{\n{}}};\n\n", inputs);
+        params = fmt::format("main0_in in [[stage_in]]{}{}", params.empty() ? "" : ", ", params);
+    }
+    result += fmt::format("fragment main0_out main0({}) {{\n", params);
+    result += fmt::format("    glsl::FragmentShader shader{{{}}};\n", init);
+    result += "    shader.shader_main();\n    main0_out out = {};\n    out.color = shader.color;\n";
+    if (writes_depth) {
+        result += "    out.gl_FragDepth = shader.gl_FragDepth;\n";
+    }
+    result += "    return out;\n}\n";
+    return result;
+}
+
+std::string FragmentModule::IntMod(std::string_view a, std::string_view b) const {
+    return msl ? fmt::format("smod({}, {})", a, b) : fmt::format("{} % {}", a, b);
+}
+
+void FragmentModule::WriteMain() {
     // We round the interpolated primary color to the nearest 1/255th
     // This maintains the PICA's 8 bits of precision
+    // (MSL: main is a member function of the shader struct, see WrapMsl)
+    out += msl ? "\nvoid shader_main() {" : "\nvoid main() {";
     out += R"(
-void main() {
 vec4 rounded_primary_color = byteround(primary_color);
 vec4 primary_fragment_color = vec4(0.0);
 vec4 secondary_fragment_color = vec4(0.0);
@@ -226,7 +449,7 @@ vec4 secondary_fragment_color = vec4(0.0);
     // Do not do any sort of processing if it's obvious we're not going to pass the alpha test
     if (config.framebuffer.alpha_test_func == FramebufferRegs::CompareFunc::Never) {
         out += "discard; }";
-        return out;
+        return;
     }
 
     // Append the scissor and depth tests
@@ -264,7 +487,7 @@ vec4 secondary_fragment_color = vec4(0.0);
     case TexturingRegs::FogMode::Gas:
         WriteGas();
         // Return early due to unimplemented gas mode
-        return out;
+        return;
     default:
         break;
     }
@@ -289,7 +512,6 @@ vec4 secondary_fragment_color = vec4(0.0);
     WriteLogicOp();
 
     out += '}';
-    return out;
 }
 
 void FragmentModule::WriteDepth() {
@@ -1626,10 +1848,14 @@ void FragmentModule::AppendProcTexShiftOffset(std::string_view v, ProcTexShift m
         out += "0.0";
         break;
     case ProcTexShift::Odd:
-        out += fmt::format("{} * float((int({}) / 2) % 2)", offset, v);
+        out += fmt::format("{} * float({})", offset,
+                           msl ? IntMod(fmt::format("int({}) / 2", v), "2")
+                               : IntMod(fmt::format("(int({}) / 2)", v), "2"));
         break;
     case ProcTexShift::Even:
-        out += fmt::format("{} * float(((int({}) + 1) / 2) % 2)", offset, v);
+        out += fmt::format("{} * float({})", offset,
+                           msl ? IntMod(fmt::format("(int({}) + 1) / 2", v), "2")
+                               : IntMod(fmt::format("((int({}) + 1) / 2)", v), "2"));
         break;
     default:
         LOG_CRITICAL(HW_GPU, "Unknown shift mode {}", mode);
@@ -1650,7 +1876,8 @@ void FragmentModule::AppendProcTexClamp(std::string_view var, ProcTexClamp mode)
         out += fmt::format("{0} = fract({0});\n", var);
         break;
     case ProcTexClamp::MirroredRepeat:
-        out += fmt::format("{0} = int({0}) % 2 == 0 ? fract({0}) : 1.0 - fract({0});\n", var);
+        out += fmt::format("{0} = {1} == 0 ? fract({0}) : 1.0 - fract({0});\n", var,
+                           IntMod(fmt::format("int({})", var), "2"));
         break;
     case ProcTexClamp::Pulse:
         out += fmt::format("{0} = {0} > 0.5 ? 1.0 : 0.0;\n", var);
@@ -1716,14 +1943,26 @@ float ProcTexLookupLUT(int offset, float coord) {
     // Noise utility
     if (config.proctex.noise_enable) {
         // See swrasterizer/proctex.cpp for more information about these functions
-        out += R"(
+        // (MSL: no array constructors, and % is smod)
+        out += msl ? R"(
+int ProcTexNoiseRand1D(int v) {
+    const int table[] = {0,4,10,8,4,9,7,12,5,15,13,14,11,15,2,11};
+    return ((smod(v, 9) + 2) * 3 & 0xF) ^ table[(v / 9) & 0xF];
+}
+)"
+                   : R"(
 int ProcTexNoiseRand1D(int v) {
     const int table[] = int[](0,4,10,8,4,9,7,12,5,15,13,14,11,15,2,11);
     return ((v % 9 + 2) * 3 & 0xF) ^ table[(v / 9) & 0xF];
 }
-
+)";
+        out += msl ? R"(
 float ProcTexNoiseRand2D(vec2 point) {
-    const int table[] = int[](10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14);
+    const int table[] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};)"
+                   : R"(
+float ProcTexNoiseRand2D(vec2 point) {
+    const int table[] = int[](10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14);)";
+        out += R"(
     int u2 = ProcTexNoiseRand1D(int(point.x));
     int v2 = ProcTexNoiseRand1D(int(point.y));
     v2 += ((u2 & 3) == 1) ? 4 : 0;
@@ -1756,9 +1995,15 @@ float ProcTexNoiseCoef(vec2 x) {
     out += "vec4 SampleProcTexColor(float lut_coord, int level) {\n";
     out += fmt::format("int lut_width = {} >> level;\n", config.proctex.lut_width);
     // Offsets for level 4-7 seem to be hardcoded
-    out += fmt::format("int lut_offsets[8] = int[]({}, {}, {}, {}, 0xF0, 0xF8, 0xFC, 0xFE);\n",
-                       config.proctex.lut_offset0, config.proctex.lut_offset1,
-                       config.proctex.lut_offset2, config.proctex.lut_offset3);
+    const std::string lut_offsets =
+        fmt::format("{}, {}, {}, {}, 0xF0, 0xF8, 0xFC, 0xFE", config.proctex.lut_offset0,
+                    config.proctex.lut_offset1, config.proctex.lut_offset2,
+                    config.proctex.lut_offset3);
+    if (msl) {
+        out += fmt::format("int lut_offsets[8] = {{{}}};\n", lut_offsets);
+    } else {
+        out += fmt::format("int lut_offsets[8] = int[]({});\n", lut_offsets);
+    }
     out += "int lut_offset = lut_offsets[level];\n";
     // For the color lut, coord=0.0 is lut[offset] and coord=1.0 is lut[offset+width-1]
     out += "lut_coord *= float(lut_width - 1);\n";
@@ -1864,7 +2109,7 @@ float ProcTexNoiseCoef(vec2 x) {
 }
 
 void FragmentModule::DefineExtensions() {
-    if (profile.has_separable_shaders) {
+    if (profile.has_separable_shaders && !msl) {
         out += "#extension GL_ARB_separate_shader_objects : enable\n";
     }
     if (config.framebuffer.shadow_rendering) {
@@ -2067,13 +2312,15 @@ uvec2 DecodeShadow(uint pixel) {
 
     if (UsesMetalPreciseDivide()) {
         // Metal::SpirvToMsl replaces the division with precise::divide (correctly rounded with
-        // fast math too), see MetalPreciseDivide.
+        // fast math too), see MetalPreciseDivide. MSL: written directly.
         out += fmt::format(R"(
 float {}(float mtl_dividend, float mtl_divisor) {{
-    return mtl_dividend / mtl_divisor;
+    return {};
 }}
 )",
-                           MetalPreciseDivide);
+                           MetalPreciseDivide,
+                           msl ? "precise::divide(mtl_dividend, mtl_divisor)"
+                               : "mtl_dividend / mtl_divisor");
     }
 
     if (profile.is_metal && UseMetalIntegerMath()) {
@@ -2565,6 +2812,12 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
 std::string GenerateFragmentShader(const FSConfig& config, const UserConfig& user,
                                    const Profile& profile) {
     FragmentModule module{config, user, profile};
+    return module.Generate();
+}
+
+std::string GenerateFragmentShaderMSL(const FSConfig& config, const UserConfig& user,
+                                      const Profile& profile) {
+    FragmentModule module{config, user, profile, true};
     return module.Generate();
 }
 
