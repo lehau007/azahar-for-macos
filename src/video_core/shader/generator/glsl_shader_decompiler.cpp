@@ -513,6 +513,10 @@ private:
                                 : std::move(src1);
 
                         dot = fmt::format("dot(sanitize_mul({}, {}), vec4(1.0))", src1_, src2);
+                    } else if (opcode == OpCode::Id::DPH || opcode == OpCode::Id::DPHI) {
+                        // Like the interpreter: src1.w is replaced by 1 (for DPHI src1 is the
+                        // inverted source, as GetSrc1(is_inverted) above).
+                        dot = fmt::format("dot(vec4({}.xyz, 1.0), {})", src1, src2);
                     } else {
                         dot = fmt::format("dot({}, {})", src1, src2);
                     }
