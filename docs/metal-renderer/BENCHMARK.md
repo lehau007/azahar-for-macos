@@ -30,6 +30,18 @@ Optimized on 2026-12-09, see [Exact fp32 combiners and merger](#exact-fp32-combi
 - At 4x the Metal GPU time per frame drops from 2.71 ms to 1.70 ms and the frame rate rises by
   25%. Metal is now 10% slower than Vulkan at 4x, against 28% slower in the same session before.
 
+Later the same day (each step has its own section below):
+
+- [Asynchronous presentation](#asynchronous-presentation-2026-12-09): a present thread acquires
+  the drawable and copies the frame. 4x: 424-428 fps against 432-434 for Vulkan.
+- [MSL written directly by the generators](#msl-written-directly-by-the-generators-2026-12-09):
+  no glslang and SPIRV-Cross for most shaders. Warm 4x: Metal is ahead of Vulkan (472-475 fps
+  against 465-469), with a lower p99.9 and worst frame.
+- [Compile workers and deferred encoding](#compile-workers-and-deferred-encoding-2026-12-09):
+  shaders and pipelines compile on worker threads, a recording thread encodes. Warm 4x:
+  521 fps against 503-508 for Vulkan. Cold cache, 1x: worst frame 239-242 ms against 941-950 ms
+  for Vulkan.
+
 ## Unthrottled (median of 3 runs)
 
 A frame is one emulated LCD VBlank (60 per second at 100% speed; this game renders every second
@@ -189,7 +201,8 @@ pipelines):
     compiled precise.
   - D24 writes the float that follows `q * 2^-24`, which is the correctly rounded
     `q / (2^24 - 1)` for every q.
-  - Sirit shadow-rendering shaders with W-buffering are compiled precise.
+  - Shadow rendering shaders also go through glslang and SPIRV-Cross (the sirit generator is
+    not used by Metal), so the same rule applies to them.
 - New test `Blending of flat colors is exact` (`[t5blend]`): 1280 random blend configurations
   in 5 color formats over random destination bits, compared exactly. The older blend test uses
   gradients and a tolerance, so it cannot catch a one-LSB error. The new test fails with
@@ -413,9 +426,8 @@ up the time of all workers (6.6-6.8 s `newLibrary`, 8.1 s pipelines cold), not w
   - With fast functions, `fract()` returns 1.0 for tiny negative inputs. This affects wrap
     emulation and proctex.
   - macOS 13 and 14 (`fastMathEnabled`, no Inf/NaN guarantee) are untested.
-- Shader creation is still synchronous, but costs about 0.07 ms per shader with a warm macOS
-  shader cache (direct MSL).
-- With a cold cache, `newLibrary` compiles to GPU code and still takes tens of ms per shader.
-  Asynchronous compilation (step 4) addresses this. The MSL text changed, so the macOS cache
-  misses once for every shader seen before.
+- With a cold cache, `newLibrary` still takes tens of ms per shader. It now runs on the compile
+  workers, so the draws that need the shader wait on the recording thread instead of the
+  emulation thread: the worst cold frame is still about 240 ms. The MSL text changed, so the
+  macOS cache misses once for every shader seen before.
 - Vulkan GPU time is not measured.

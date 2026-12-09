@@ -422,7 +422,8 @@ u64 FrontEndRuns() {
 
 // Shader creation stalls the emulation thread: the fragment and vertex generators must write MSL
 // for newLibrary directly, without the GLSL -> SPIR-V -> MSL round trip (about 5 ms of front end
-// work per shader). Only shadow rendering fragment shaders may still take the sirit SPIR-V path.
+// work per shader). Only shadow rendering fragment shaders may still take the GLSL -> glslang ->
+// SPIRV-Cross path.
 TEST_CASE("Fragment and vertex shaders are generated as MSL", "[metal][t4][t4msl]") {
     REQUIRE_METAL_DEVICE();
     Metal::Instance instance;
