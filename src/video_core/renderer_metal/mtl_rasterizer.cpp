@@ -246,7 +246,8 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
     if (!accelerate) {
         pipeline_info.state.vertex_layout = software_layout;
     }
-    MTL::RenderPipelineState* pipeline =
+    // A future, created on a pipeline worker.
+    const Pipeline* pipeline =
         pipeline_cache.GetRenderPipeline(*vs, *fragment_shader, pipeline_info);
     if (!pipeline) {
         vertex_batch.clear();
@@ -283,6 +284,14 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
         binding_offsets[0] = offset;
     }
 
+    // The pipeline may still be compiling (the shaders of the previous draws compile
+    // concurrently meanwhile). A creation failure was logged: skip the draw.
+    pipeline->Wait();
+    if (!pipeline->state) {
+        vertex_batch.clear();
+        return;
+    }
+
     // 5. Render pass and encoder.
     MTL::RenderPassDescriptor* pass = MTL::RenderPassDescriptor::renderPassDescriptor();
     if (color_texture) {
@@ -310,7 +319,7 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
     }
 
     MTL::RenderCommandEncoder* encoder = scheduler.GetRenderEncoder(pass);
-    encoder->setRenderPipelineState(pipeline);
+    encoder->setRenderPipelineState(pipeline->state.get());
     encoder->setDepthStencilState(depth_stencil_state);
 
     // Vulkan-style viewport (y down in framebuffer space): flip with a negative height.
