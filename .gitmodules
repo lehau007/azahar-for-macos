@@ -106,3 +106,6 @@
 [submodule "microtar"]
 	path = externals/microtar
 	url = https://github.com/azahar-emu/microtar
+[submodule "externals/spirv-cross"]
+	path = externals/spirv-cross
+	url = https://github.com/KhronosGroup/SPIRV-Cross.git

@@ -16,6 +16,7 @@ add_executable(tests
     audio_core/decoder_tests.cpp
     video_core/pica_types.cpp
     video_core/shader.cpp
+    video_core/shader_setup.cpp
     audio_core/merryhime_3ds_audio/merry_audio/merry_audio.cpp
     audio_core/merryhime_3ds_audio/merry_audio/merry_audio.h
     audio_core/merryhime_3ds_audio/merry_audio/service_fixture.cpp
@@ -32,6 +33,30 @@ endif()
 
 target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_core)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} catch2 nihstro-headers Threads::Threads)
+
+if (ENABLE_METAL)
+    # Metal renderer differential tests (see docs/metal-renderer/PLAN.md)
+    target_sources(tests PRIVATE
+        video_core/metal/harness.cpp
+        video_core/metal/harness.h
+        video_core/metal/t0_harness.cpp
+        video_core/metal/t1_infra.cpp
+        video_core/metal/t2_texture_formats.cpp
+        video_core/metal/t3_transfer.cpp
+        video_core/metal/t4_shader_compile.cpp
+        video_core/metal/t5_lighting_fx.cpp
+        video_core/metal/t5_pipeline.cpp
+        video_core/metal/t5_raster_core.cpp
+        video_core/metal/t5_texturing.cpp
+        video_core/metal/t6_cache_coherence.cpp
+        video_core/metal/t7_present.cpp
+        video_core/metal/t8_game_run.cpp
+        video_core/metal/t9_async_compile.cpp
+        video_core/metal/t10_stream_wrap.cpp
+    )
+    target_link_libraries(tests PRIVATE lodepng tsl::robin_map)
+    target_include_directories(tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+endif()
 
 if (ENABLE_LIBRETRO)
     target_link_libraries(tests PRIVATE $<TARGET_OBJECTS:citra_libretro_common>)

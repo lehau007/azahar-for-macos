@@ -3,8 +3,83 @@
 // Refer to the LICENSE.txt file included.
 
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
+#include "video_core/shader/generator/metal_experiment.h"
+#include "video_core/shader/generator/msl_prelude.h"
 
 namespace Pica::Shader::Generator::GLSL {
+
+namespace {
+/// True for the logic ops whose result depends on the destination color (Metal emulates them
+/// with framebuffer fetch).
+bool UseMetalShaderMerger() {
+    static const bool fixed = MetalExperiment("AZAHAR_MTL_EXP_FIXED_MERGER");
+    return !fixed;
+}
+
+/// True for the exact TEV combiners (8-bit PICA math), false for the OpenGL/Vulkan float ones.
+bool UseMetalExactTev() {
+    static const bool use_float = MetalExperiment("AZAHAR_MTL_EXP_FLOAT_TEV");
+    return !use_float;
+}
+
+/// True for the previous implementation of the exact TEV combiners and output merger with int32
+/// math (A/B measurements only). The default computes the same results with fp32.
+bool UseMetalIntegerMath() {
+    static const bool use_int = MetalExperiment("AZAHAR_MTL_EXP_INT_MERGE");
+    return use_int;
+}
+
+bool LogicOpReadsDest(FramebufferRegs::LogicOp op) {
+    using LogicOp = FramebufferRegs::LogicOp;
+    switch (op) {
+    case LogicOp::Clear:
+    case LogicOp::Copy:
+    case LogicOp::Set:
+    case LogicOp::CopyInverted:
+    case LogicOp::NoOp:
+        return false;
+    default:
+        return true;
+    }
+}
+
+/// True for the blend factors that read the destination color.
+bool BlendFactorReadsDest(FramebufferRegs::BlendFactor factor) {
+    using BlendFactor = FramebufferRegs::BlendFactor;
+    switch (factor) {
+    case BlendFactor::DestColor:
+    case BlendFactor::OneMinusDestColor:
+    case BlendFactor::DestAlpha:
+    case BlendFactor::OneMinusDestAlpha:
+    case BlendFactor::SourceAlphaSaturate:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// True if the blend result of a channel group depends on the destination color: a Zero
+/// destination factor makes the destination term 0 for every equation.
+bool BlendReadsDest(const BlendConfig& blend) {
+    return blend.dst_factor != FramebufferRegs::BlendFactor::Zero ||
+           BlendFactorReadsDest(blend.src_factor) || BlendFactorReadsDest(blend.dst_factor);
+}
+
+/// Bits per channel (r, g, b, a) of a PICA color buffer format.
+std::array<u32, 4> ColorFormatBits(FramebufferRegs::ColorFormat format) {
+    switch (format) {
+    case FramebufferRegs::ColorFormat::RGB5A1:
+        return {5, 5, 5, 1};
+    case FramebufferRegs::ColorFormat::RGB565:
+        return {5, 6, 5, 8};
+    case FramebufferRegs::ColorFormat::RGBA4:
+        return {4, 4, 4, 4};
+    default:
+        return {8, 8, 8, 8};
+    }
+}
+} // Anonymous namespace
+
 
 using ProcTexClamp = TexturingRegs::ProcTexClamp;
 using ProcTexShift = TexturingRegs::ProcTexShift;
@@ -102,33 +177,289 @@ layout (binding = 2, std140) uniform fs_data {
 )";
 
 FragmentModule::FragmentModule(const FSConfig& config_, const UserConfig& user_,
-                               const Profile& profile_)
-    : config{config_}, user{user_}, profile{profile_} {
+                               const Profile& profile_, bool msl_)
+    : config{config_}, user{user_}, profile{profile_}, msl{msl_} {
+    ASSERT(!msl || (profile.is_metal && !config.framebuffer.shadow_rendering));
+    metal_rgb_blend = config.framebuffer.requested_rgb_blend;
+    metal_alpha_blend = config.framebuffer.requested_alpha_blend;
     config.ApplyProfile(profile_);
+    if (profile.is_metal && !config.framebuffer.shadow_rendering && UseMetalShaderMerger()) {
+        // Metal has no logic ops and its fixed-function blending/format conversion rounds where
+        // the PICA truncates: the output merger runs in the shader (programmable blending).
+        metal_output_merger = true;
+        if (config.framebuffer.alphablend_enable) {
+            // The integer merger always reads the destination when blending (kept as it was
+            // for A/B measurements).
+            use_framebuffer_fetch = UseMetalIntegerMath() || BlendReadsDest(metal_rgb_blend) ||
+                                    BlendReadsDest(metal_alpha_blend);
+        } else {
+            use_framebuffer_fetch = LogicOpReadsDest(config.framebuffer.logic_op);
+        }
+    }
     out.reserve(RESERVE_SIZE);
     DefineExtensions();
-    DefineInterface();
-    if (profile.is_vulkan) {
-        DefineBindingsVK();
+    if (msl) {
+        // Interface and bindings: see WrapMsl.
     } else {
-        DefineBindingsGL();
+        DefineInterface();
+        if (profile.is_vulkan) {
+            DefineBindingsVK();
+        } else {
+            DefineBindingsGL();
+        }
     }
     DefineHelpers();
     DefineShadowHelpers();
     DefineLightingHelpers();
     DefineProcTexSampler();
-    for (u32 i = 0; i < 4; i++) {
-        DefineTexUnitSampler(i);
+    if (!msl) {
+        // MSL: only the ones the shader calls, see Generate.
+        for (u32 i = 0; i < 4; i++) {
+            DefineTexUnitSampler(i);
+        }
     }
 }
 
 FragmentModule::~FragmentModule() = default;
 
 std::string FragmentModule::Generate() {
+    WriteMain();
+    if (msl) {
+        // The texture unit samplers the shader calls (their textures are not bound otherwise),
+        // after main: member functions of the shader struct can be called before their
+        // definition. Unused declarations cost compile time.
+        for (u32 i = 0; i < 4; i++) {
+            if (MSL::UsesIdentifier(out, fmt::format("sampleTexUnit{}", i))) {
+                out += '\n';
+                DefineTexUnitSampler(i);
+            }
+        }
+        return WrapMsl();
+    }
+    return out;
+}
+
+
+namespace {
+
+/// MSL: the fs_data uniform block with the std140 layout of FSUniformBlockDef (as SPIRV-Cross
+/// declared it: spot_direction is followed by a float in its std140 padding).
+constexpr std::string_view MslLightSrcDef = R"(
+struct LightSrc {
+    float3 specular_0;
+    float3 specular_1;
+    float3 diffuse;
+    float3 ambient;
+    float3 position;
+    packed_float3 spot_direction;
+    float dist_atten_bias;
+    float dist_atten_scale;
+};
+static_assert(sizeof(LightSrc) == 112, "LightSrc layout");
+)";
+
+struct MslUniform {
+    std::string_view type;
+    std::string_view name;
+    std::string_view array;
+};
+
+constexpr std::array<MslUniform, 30> MslFSUniforms{{
+    {"int", "framebuffer_scale", ""},
+    {"int", "alphatest_ref", ""},
+    {"float", "depth_scale", ""},
+    {"float", "depth_offset", ""},
+    {"float", "shadow_bias_constant", ""},
+    {"float", "shadow_bias_linear", ""},
+    {"int", "scissor_x1", ""},
+    {"int", "scissor_y1", ""},
+    {"int", "scissor_x2", ""},
+    {"int", "scissor_y2", ""},
+    {"int", "fog_lut_offset", ""},
+    {"int", "proctex_noise_lut_offset", ""},
+    {"int", "proctex_color_map_offset", ""},
+    {"int", "proctex_alpha_map_offset", ""},
+    {"int", "proctex_lut_offset", ""},
+    {"int", "proctex_diff_lut_offset", ""},
+    {"float", "proctex_bias", ""},
+    {"int", "shadow_texture_bias", ""},
+    {"int4", "lighting_lut_offset", "[6]"},
+    {"float3", "fog_color", ""},
+    {"float2", "proctex_noise_f", ""},
+    {"float2", "proctex_noise_a", ""},
+    {"float2", "proctex_noise_p", ""},
+    {"float3", "lighting_global_ambient", ""},
+    {"LightSrc", "light_src", "[8]"},
+    {"float4", "const_color", "[6]"},
+    {"float4", "tev_combiner_buffer_color", ""},
+    {"float3", "tex_lod_bias", ""},
+    {"float4", "tex_border_color", "[3]"},
+    {"float4", "blend_color", ""},
+}};
+
+/// MSL: fragment shader inputs, as the vertex shader outputs them.
+struct MslInput {
+    std::string_view glsl_type;
+    std::string_view msl_type;
+    std::string_view name;
+    Semantic location;
+};
+
+constexpr std::array<MslInput, 7> MslFSInputs{{
+    {"vec4", "float4", "primary_color", Semantic::Color},
+    {"vec2", "float2", "texcoord0", Semantic::Texcoord0},
+    {"vec2", "float2", "texcoord1", Semantic::Texcoord1},
+    {"vec2", "float2", "texcoord2", Semantic::Texcoord2},
+    {"float", "float", "texcoord0_w", Semantic::Texcoord0_W},
+    {"vec4", "float4", "normquat", Semantic::Normquat},
+    {"vec3", "float3", "view", Semantic::View},
+}};
+
+} // Anonymous namespace
+
+std::string FragmentModule::WrapMsl() {
+    ASSERT(!use_fragment_shader_barycentric && !use_fragment_shader_interlock);
+    const std::string body = std::move(out);
+    const auto uses = [&body](std::string_view name) { return MSL::UsesIdentifier(body, name); };
+
+    // Members of the shader struct initialized by the entry point, in declaration order, and the
+    // entry point parameters (same indices as the SPIRV-Cross translation of the GLSL shader,
+    // see the binding table in renderer_metal/mtl_shader_util.h).
+    // Textures and samplers are references to the entry point parameters (combined samplers:
+    // to locals of the entry point, `samplers`), see msl_prelude.h.
+    std::string members;
+    std::string init;
+    std::string params;
+    std::string samplers;
+    const auto add_member = [&](std::string_view decl, std::string_view value) {
+        members += fmt::format("{}\n", decl);
+        init += fmt::format("{}{}", init.empty() ? "" : ", ", value);
+    };
+    const auto add_param = [&](std::string_view param) {
+        params += fmt::format("{}{}", params.empty() ? "" : ", ", param);
+    };
+    const auto add_sampler = [&](std::string_view type, std::string_view texture_type,
+                                 std::string_view name, u32 index) {
+        add_member(fmt::format("thread {}& {};", type, name), fmt::format("{}_sampler", name));
+        samplers += fmt::format("    glsl::{0} {1}_sampler{{{1}, {1}Smplr}};\n", type, name);
+        add_param(fmt::format("{} {} [[texture({})]]", texture_type, name, index));
+        add_param(fmt::format("sampler {}Smplr [[sampler({})]]", name, index));
+    };
+
+    bool uses_uniforms = false;
+    std::string uniform_struct = "\nstruct fs_data {\n";
+    std::string uniform_macros;
+    for (const MslUniform& uniform : MslFSUniforms) {
+        uniform_struct += fmt::format("    {} {}{};\n", uniform.type, uniform.name, uniform.array);
+        uniform_macros += fmt::format("#define {0} fs_uniforms.{0}\n", uniform.name);
+        uses_uniforms |= uses(uniform.name);
+    }
+    uniform_struct += "};\nstatic_assert(sizeof(fs_data) == 0x530, \"fs_data layout\");\n";
+    if (uses_uniforms) {
+        add_member("constant fs_data& fs_uniforms;", "fs_uniforms");
+        add_param("constant fs_data& fs_uniforms [[buffer(2)]]");
+    }
+
+    if (uses("tex0")) {
+        switch (config.texture.texture0_type.Value()) {
+        case TextureType::Shadow2D:
+            add_member("thread usampler2D& tex0;", "tex0");
+            add_param("texture2d<uint> tex0 [[texture(0)]]");
+            break;
+        case TextureType::ShadowCube:
+            // Faces px, nx, py, ny, pz, nz at texture(0..5).
+            add_member("thread array<usampler2D, 6>& tex0;", "tex0");
+            add_param("array<texture2d<uint>, 6> tex0 [[texture(0)]]");
+            break;
+        case TextureType::TextureCube:
+            add_sampler("samplerCube", "texturecube<float>", "tex0", 0);
+            break;
+        default:
+            add_sampler("sampler2D", "texture2d<float>", "tex0", 0);
+            break;
+        }
+    }
+    if (uses("tex1")) {
+        add_sampler("sampler2D", "texture2d<float>", "tex1", 6);
+    }
+    if (uses("tex2")) {
+        add_sampler("sampler2D", "texture2d<float>", "tex2", 7);
+    }
+    if (uses("tex_normal")) {
+        add_sampler("sampler2D", "texture2d<float>", "tex_normal", 9);
+    }
+    constexpr std::array<std::pair<std::string_view, u32>, 3> luts{{
+        {"texture_buffer_lut_lf", 11},
+        {"texture_buffer_lut_rg", 12},
+        {"texture_buffer_lut_rgba", 13},
+    }};
+    for (const auto& [name, index] : luts) {
+        if (uses(name)) {
+            add_member(fmt::format("thread samplerBuffer& {};", name), name);
+            add_param(fmt::format("texture_buffer<float> {} [[texture({})]]", name, index));
+        }
+    }
+    if (uses("fb_color")) {
+        add_member("vec4 fb_color;", "fb_color");
+        add_param("float4 fb_color [[color(0)]]");
+    }
+    std::string inputs;
+    for (const MslInput& input : MslFSInputs) {
+        if (uses(input.name)) {
+            add_member(fmt::format("{} {};", input.glsl_type, input.name),
+                       fmt::format("in.{}", input.name));
+            inputs += fmt::format("    {} {} [[user(locn{})]];\n", input.msl_type, input.name,
+                                  static_cast<u32>(input.location));
+        }
+    }
+    if (uses("gl_FragCoord")) {
+        add_member("vec4 gl_FragCoord;", "gl_FragCoord");
+        add_param("float4 gl_FragCoord [[position]]");
+    }
+    const bool writes_depth = uses("gl_FragDepth");
+
+    std::string result{MslLightSrcDef};
+    result += uniform_struct;
+    result += "\nnamespace glsl {\n\n";
+    result += uniform_macros;
+    result += MSL::AlwaysInlineBegin;
+    result += "struct FragmentShader {\n";
+    result += members;
+    result += "vec4 color = {};\nfloat gl_FragDepth = {};\n";
+    result += body;
+    result += "\n};\n";
+    result += MSL::AlwaysInlineEnd;
+    result += "\n} // namespace glsl\n\n";
+    result += "struct main0_out {\n    float4 color [[color(0)]];\n";
+    if (writes_depth) {
+        result += "    float gl_FragDepth [[depth(any)]];\n";
+    }
+    result += "};\n\n";
+    if (!inputs.empty()) {
+        result += fmt::format("struct main0_in {{\n{}}};\n\n", inputs);
+        params = fmt::format("main0_in in [[stage_in]]{}{}", params.empty() ? "" : ", ", params);
+    }
+    result += fmt::format("fragment main0_out main0({}) {{\n", params);
+    result += samplers;
+    result += fmt::format("    glsl::FragmentShader shader{{{}}};\n", init);
+    result += "    shader.shader_main();\n    main0_out out = {};\n    out.color = shader.color;\n";
+    if (writes_depth) {
+        result += "    out.gl_FragDepth = shader.gl_FragDepth;\n";
+    }
+    result += "    return out;\n}\n";
+    return MSL::Prelude(body) + result;
+}
+
+std::string FragmentModule::IntMod(std::string_view a, std::string_view b) const {
+    return msl ? fmt::format("smod({}, {})", a, b) : fmt::format("{} % {}", a, b);
+}
+
+void FragmentModule::WriteMain() {
     // We round the interpolated primary color to the nearest 1/255th
     // This maintains the PICA's 8 bits of precision
+    // (MSL: main is a member function of the shader struct, see WrapMsl)
+    out += msl ? "\nvoid shader_main() {" : "\nvoid main() {";
     out += R"(
-void main() {
 vec4 rounded_primary_color = byteround(primary_color);
 vec4 primary_fragment_color = vec4(0.0);
 vec4 secondary_fragment_color = vec4(0.0);
@@ -137,7 +468,7 @@ vec4 secondary_fragment_color = vec4(0.0);
     // Do not do any sort of processing if it's obvious we're not going to pass the alpha test
     if (config.framebuffer.alpha_test_func == FramebufferRegs::CompareFunc::Never) {
         out += "discard; }";
-        return out;
+        return;
     }
 
     // Append the scissor and depth tests
@@ -175,7 +506,7 @@ vec4 secondary_fragment_color = vec4(0.0);
     case TexturingRegs::FogMode::Gas:
         WriteGas();
         // Return early due to unimplemented gas mode
-        return out;
+        return;
     default:
         break;
     }
@@ -183,17 +514,23 @@ vec4 secondary_fragment_color = vec4(0.0);
     if (config.framebuffer.shadow_rendering) {
         WriteShadow();
     } else {
-        out += "gl_FragDepth = depth;\n";
+        if (metal_output_merger) {
+            WriteMetalDepthOutput();
+        } else {
+            out += "gl_FragDepth = depth;\n";
+        }
         // Round the final fragment color to maintain the PICA's 8 bits of precision
         out += "combiner_output = byteround(combiner_output);\n";
-        WriteBlending();
+        if (!metal_output_merger) {
+            // Metal: blending is part of WriteMetalOutputMerger.
+            WriteBlending();
+        }
         out += "color = combiner_output;\n";
     }
 
     WriteLogicOp();
 
     out += '}';
-    return out;
 }
 
 void FragmentModule::WriteDepth() {
@@ -209,10 +546,29 @@ void FragmentModule::WriteDepth() {
     } else {
         out += "float z_over_w = -gl_FragCoord.z;\n";
     }
+    if (profile.is_metal) {
+        // Metal fragment shaders use fast math (see Metal::CompileMsl). The depth of the same
+        // geometry must not depend on the shader (games draw it again with another configuration
+        // and the depth test Equal), so its computation must not be left to the optimizer: an
+        // explicit FMA is rounded once in every shader and every math mode (a * b + c may or may
+        // not be contracted), and the W-buffer division stays correctly rounded.
+        out += "float depth = fma(z_over_w, depth_scale, depth_offset);\n";
+        if (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering) {
+            out += fmt::format("depth = {}(depth, gl_FragCoord.w);\n", MetalPreciseDivide);
+        }
+        return;
+    }
     out += "float depth = z_over_w * depth_scale + depth_offset;\n";
     if (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering) {
         out += "depth /= gl_FragCoord.w;\n";
     }
+}
+
+bool FragmentModule::UsesMetalPreciseDivide() const {
+    return profile.is_metal &&
+           (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering ||
+            (metal_output_merger &&
+             config.framebuffer.depth_format.Value() == FramebufferRegs::DepthFormat::D16));
 }
 
 void FragmentModule::WriteScissor() {
@@ -409,6 +765,106 @@ void FragmentModule::AppendAlphaCombiner(Pica::TexturingRegs::TevStageConfig::Op
     out += fmt::format("clamp({}, 0.0, 1.0)", get_combiner());
 }
 
+void FragmentModule::AppendMetalCombiner(Pica::TexturingRegs::TevStageConfig::Operation operation,
+                                         std::string_view inputs, std::string_view type) {
+    using Operation = Pica::TexturingRegs::TevStageConfig::Operation;
+    // The PICA combiners work on 8-bit integers and truncate divisions (see
+    // SwRenderer::ColorCombine); float math rounds and the stage scales amplify the difference.
+    // This is the integer math of AppendMetalIntegerCombiner on integer-valued fp32 numbers
+    // (Apple GPUs run fp32 FMA at full rate but emulate integer division by 255):
+    //  - every product and sum is an integer of magnitude below 2^24 (at most 2 * 255 * 255), so
+    //    it is exact in fp32 whatever the evaluation order or FMA contraction;
+    //  - the truncating division x / 255 of an integer 0 <= x <= 130050 is floor((x + 0.5) / 255),
+    //    computed as floor(x * (1.0 / 255.0) + 0.5 / 255.0) (one FMA): (x + 0.5) / 255 is at
+    //    least 0.5 / 255 (~2e-3) away from an integer, while the rounding error of the constants
+    //    and of the arithmetic (in any order, fused or not) is below 511 * 2^-22 (~1.2e-4), so
+    //    floor() is exact, also with fast math. Checked exhaustively for every input on the CPU
+    //    and on the GPU in every Metal math mode.
+    // The results are equal to the integer version bit for bit.
+    const auto input = [&](u32 i) { return fmt::format("round({}_{} * 255.0)", inputs, i); };
+    const auto div255 = [](std::string_view x) {
+        return fmt::format("floor(({}) * (1.0 / 255.0) + (0.5 / 255.0))", x);
+    };
+    const std::string a = input(1);
+    const std::string b = input(2);
+    const std::string c = input(3);
+    const std::string result = [&]() -> std::string {
+        switch (operation) {
+        case Operation::Replace:
+            return a;
+        case Operation::Modulate:
+            return div255(fmt::format("{} * {}", a, b));
+        case Operation::Add:
+            return fmt::format("{} + {}", a, b);
+        case Operation::AddSigned:
+            return fmt::format("{} + {} - 128.0", a, b);
+        case Operation::Lerp:
+            return div255(fmt::format("{0} * {2} + {1} * (255.0 - {2})", a, b, c));
+        case Operation::Subtract:
+            return fmt::format("{} - {}", a, b);
+        case Operation::MultiplyThenAdd:
+            return div255(fmt::format("{} * {} + 255.0 * {}", a, b, c));
+        case Operation::AddThenMultiply:
+            return div255(fmt::format("min({} + {}, 255.0) * {}", a, b, c));
+        case Operation::Dot3_RGB:
+        case Operation::Dot3_RGBA:
+            if (type == "vec3") {
+                return fmt::format("vec3(tev_dot3({}, {}))", a, b);
+            }
+            [[fallthrough]];
+        default:
+            LOG_CRITICAL(Render, "Unknown combiner operation: {}", operation);
+            return fmt::format("{}(0.0)", type);
+        }
+    }();
+    out += fmt::format("clamp({}, 0.0, 255.0) * (1.0 / 255.0)", result);
+}
+
+void FragmentModule::AppendMetalIntegerCombiner(
+    Pica::TexturingRegs::TevStageConfig::Operation operation, std::string_view inputs,
+    std::string_view int_type, std::string_view float_type) {
+    using Operation = Pica::TexturingRegs::TevStageConfig::Operation;
+    // The PICA combiners work on 8-bit integers and truncate divisions (see
+    // SwRenderer::ColorCombine); float math rounds and the stage scales amplify the difference.
+    const auto input = [&](u32 i) {
+        return fmt::format("{}(round({}_{} * 255.0))", int_type, inputs, i);
+    };
+    const std::string a = input(1);
+    const std::string b = input(2);
+    const std::string c = input(3);
+    const std::string result = [&]() -> std::string {
+        switch (operation) {
+        case Operation::Replace:
+            return a;
+        case Operation::Modulate:
+            return fmt::format("{} * {} / 255", a, b);
+        case Operation::Add:
+            return fmt::format("{} + {}", a, b);
+        case Operation::AddSigned:
+            return fmt::format("{} + {} - 128", a, b);
+        case Operation::Lerp:
+            return fmt::format("({0} * {2} + {1} * (255 - {2})) / 255", a, b, c);
+        case Operation::Subtract:
+            return fmt::format("{} - {}", a, b);
+        case Operation::MultiplyThenAdd:
+            return fmt::format("({} * {} + 255 * {}) / 255", a, b, c);
+        case Operation::AddThenMultiply:
+            return fmt::format("min({} + {}, {}(255)) * {} / 255", a, b, int_type, c);
+        case Operation::Dot3_RGB:
+        case Operation::Dot3_RGBA:
+            if (int_type == "ivec3") {
+                return fmt::format("ivec3(tev_dot3_int({}, {}))", a, b);
+            }
+            [[fallthrough]];
+        default:
+            LOG_CRITICAL(Render, "Unknown combiner operation: {}", operation);
+            return fmt::format("{}(0)", int_type);
+        }
+    }();
+    out += fmt::format("{0}(clamp({1}, {2}(0), {2}(255))) * (1.0 / 255.0)", float_type, result,
+                       int_type);
+}
+
 void FragmentModule::WriteAlphaTestCondition(FramebufferRegs::CompareFunc func) {
     const auto get_cond = [func]() -> std::string {
         using CompareFunc = Pica::FramebufferRegs::CompareFunc;
@@ -447,9 +903,19 @@ void FragmentModule::WriteTevStage(u32 index) {
         AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
 
         // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
-        out += fmt::format(";\nvec3 color_output_{} = byteround(", index);
-        AppendColorCombiner(stage.color_op);
-        out += ");\n";
+        if (profile.is_metal && UseMetalExactTev()) {
+            out += fmt::format(";\nvec3 color_output_{} = ", index);
+            if (UseMetalIntegerMath()) {
+                AppendMetalIntegerCombiner(stage.color_op, "color_results", "ivec3", "vec3");
+            } else {
+                AppendMetalCombiner(stage.color_op, "color_results", "vec3");
+            }
+            out += ";\n";
+        } else {
+            out += fmt::format(";\nvec3 color_output_{} = byteround(", index);
+            AppendColorCombiner(stage.color_op);
+            out += ");\n";
+        }
 
         if (stage.color_op == Pica::TexturingRegs::TevStageConfig::Operation::Dot3_RGBA) {
             // result of Dot3_RGBA operation is also placed to the alpha component
@@ -462,9 +928,19 @@ void FragmentModule::WriteTevStage(u32 index) {
             out += ";\nalpha_results_3 = ";
             AppendAlphaModifier(stage.alpha_modifier3, stage.alpha_source3, index);
 
-            out += fmt::format(";\nfloat alpha_output_{} = byteround(", index);
-            AppendAlphaCombiner(stage.alpha_op);
-            out += ");\n";
+            if (profile.is_metal && UseMetalExactTev()) {
+                out += fmt::format(";\nfloat alpha_output_{} = ", index);
+                if (UseMetalIntegerMath()) {
+                    AppendMetalIntegerCombiner(stage.alpha_op, "alpha_results", "int", "float");
+                } else {
+                    AppendMetalCombiner(stage.alpha_op, "alpha_results", "float");
+                }
+                out += ";\n";
+            } else {
+                out += fmt::format(";\nfloat alpha_output_{} = byteround(", index);
+                AppendAlphaCombiner(stage.alpha_op);
+                out += ");\n";
+            }
         }
 
         out += fmt::format("combiner_output = vec4("
@@ -870,6 +1346,14 @@ do {
 }
 
 void FragmentModule::WriteLogicOp() {
+    if (metal_output_merger) {
+        if (UseMetalIntegerMath()) {
+            WriteMetalIntegerOutputMerger();
+        } else {
+            WriteMetalOutputMerger();
+        }
+        return;
+    }
     const auto logic_op = config.framebuffer.logic_op.Value();
     switch (logic_op) {
     case FramebufferRegs::LogicOp::Clear:
@@ -882,7 +1366,12 @@ void FragmentModule::WriteLogicOp() {
         // Take the color output as-is
         break;
     case FramebufferRegs::LogicOp::CopyInverted:
-        out += "color = ~color;\n";
+        if (profile.is_metal) {
+            // '~' is not defined for vec4. For UNORM targets ~c == 1.0 - c.
+            out += "color = vec4(1.0) - color;\n";
+        } else {
+            out += "color = ~color;\n";
+        }
         break;
     case FramebufferRegs::LogicOp::NoOp:
         // We need to discard the color, but not necessarily the depth. This is not possible
@@ -892,6 +1381,413 @@ void FragmentModule::WriteLogicOp() {
         LOG_CRITICAL(HW_GPU, "Unhandled logic_op {:x}", logic_op);
         UNIMPLEMENTED();
     }
+}
+
+void FragmentModule::WriteMetalOutputMerger() {
+    using LogicOp = FramebufferRegs::LogicOp;
+    using BlendEquation = FramebufferRegs::BlendEquation;
+    using BlendFactor = FramebufferRegs::BlendFactor;
+    const bool blend = config.framebuffer.alphablend_enable != 0;
+    const LogicOp logic_op = config.framebuffer.logic_op.Value();
+    if (!blend && logic_op == LogicOp::NoOp) {
+        // Implemented with a zero color write mask (depth/stencil are still written).
+        return;
+    }
+
+    // Bits per channel of the color buffer. The PICA output merger works on 8-bit channels:
+    // the destination is expanded by bit replication and the result truncated to the format.
+    const auto color_format = config.framebuffer.color_format.Value();
+    const std::array<u32, 4> bits = ColorFormatBits(color_format);
+    const bool packed = bits != std::array<u32, 4>{8, 8, 8, 8};
+    if (!blend && logic_op == LogicOp::Copy && !packed) {
+        // The fixed-function conversion of the byte-rounded color is already exact.
+        return;
+    }
+
+    // Same math as WriteMetalIntegerOutputMerger (SwRenderer EvaluateBlendEquation / LogicOp) on
+    // integer-valued fp32 channels, except for the bitwise logic ops. Products and sums are
+    // integers of magnitude <= 2 * 255 * 255 < 2^24, exact in any order; the truncating division
+    // by 255 is the floor() form explained in AppendMetalCombiner. A negative blend result
+    // (Subtract / ReverseSubtract) floors to a negative value and is clamped to 0 like the
+    // truncated integer one.
+    const auto vec4_of = [&](auto&& value) {
+        return fmt::format("vec4({}, {}, {}, {})", value(bits[0]), value(bits[1]), value(bits[2]),
+                           value(bits[3]));
+    };
+    const std::string max_values =
+        vec4_of([](u32 n) { return fmt::format("{}.0", (1u << n) - 1); });
+    out += "{\n";
+    out += "vec4 src_bits = round(clamp(color, 0.0, 1.0) * 255.0);\n";
+    if (use_framebuffer_fetch) {
+        out += fmt::format("vec4 dst_raw = round(subpassLoad(fb_color) * {});\n", max_values);
+        constexpr std::array<char, 4> components{'x', 'y', 'z', 'w'};
+        std::array<std::string, 4> expand;
+        for (std::size_t i = 0; i < 4; ++i) {
+            const char c = components[i];
+            if (bits[i] == 8) {
+                expand[i] = fmt::format("dst_raw.{}", c);
+            } else if (bits[i] == 1) {
+                expand[i] = fmt::format("dst_raw.{} * 255.0", c);
+            } else {
+                // Bit replication (q << (8 - n)) | (q >> (2n - 8)): the two parts do not overlap,
+                // so it is a sum; the scalings by powers of two and floor() are exact (checked
+                // for every q of 4, 5 and 6 bits).
+                expand[i] =
+                    fmt::format("(dst_raw.{0} * {1}.0 + floor(dst_raw.{0} * (1.0 / {2}.0)))", c,
+                                1u << (8 - bits[i]), 1u << (2 * bits[i] - 8));
+            }
+        }
+        if (color_format == FramebufferRegs::ColorFormat::RGB8) {
+            // Formats without alpha read back as opaque, like the PICA.
+            expand[3] = "255.0";
+        }
+        out += fmt::format("vec4 dst_bits = vec4({}, {}, {}, {});\n", expand[0], expand[1],
+                           expand[2], expand[3]);
+    } else {
+        // Not read by this blend configuration / logic op (see the constructor).
+        out += "vec4 dst_bits = vec4(0.0);\n";
+    }
+
+    if (blend) {
+        out += "vec4 const_bits = round(clamp(blend_color, 0.0, 1.0) * 255.0);\n";
+        const auto get_factor = [](BlendFactor factor) -> std::string {
+            switch (factor) {
+            case BlendFactor::Zero:
+                return "vec4(0.0)";
+            case BlendFactor::One:
+                return "vec4(255.0)";
+            case BlendFactor::SourceColor:
+                return "src_bits";
+            case BlendFactor::OneMinusSourceColor:
+                return "(vec4(255.0) - src_bits)";
+            case BlendFactor::DestColor:
+                return "dst_bits";
+            case BlendFactor::OneMinusDestColor:
+                return "(vec4(255.0) - dst_bits)";
+            case BlendFactor::SourceAlpha:
+                return "vec4(src_bits.w)";
+            case BlendFactor::OneMinusSourceAlpha:
+                return "vec4(255.0 - src_bits.w)";
+            case BlendFactor::DestAlpha:
+                return "vec4(dst_bits.w)";
+            case BlendFactor::OneMinusDestAlpha:
+                return "vec4(255.0 - dst_bits.w)";
+            case BlendFactor::ConstantColor:
+                return "const_bits";
+            case BlendFactor::OneMinusConstantColor:
+                return "(vec4(255.0) - const_bits)";
+            case BlendFactor::ConstantAlpha:
+                return "vec4(const_bits.w)";
+            case BlendFactor::OneMinusConstantAlpha:
+                return "vec4(255.0 - const_bits.w)";
+            case BlendFactor::SourceAlphaSaturate:
+                return "vec4(vec3(min(src_bits.w, 255.0 - dst_bits.w)), 255.0)";
+            default:
+                LOG_CRITICAL(HW_GPU, "Unknown blend factor {}", factor);
+                return "vec4(255.0)";
+            }
+        };
+        const auto get_equation = [](BlendEquation eq) -> std::string_view {
+            switch (eq) {
+            case BlendEquation::Add:
+                return "S + D";
+            case BlendEquation::Subtract:
+                return "S - D";
+            case BlendEquation::ReverseSubtract:
+                return "D - S";
+            case BlendEquation::Min:
+                return "min(S, D)";
+            case BlendEquation::Max:
+                return "max(S, D)";
+            default:
+                LOG_CRITICAL(HW_GPU, "Unknown blend equation {}", eq);
+                return "S + D";
+            }
+        };
+        const auto write_channels = [&](const BlendConfig& cfg, std::string_view swizzle,
+                                        std::string_view type) {
+            std::string expr{get_equation(cfg.eq)};
+            // Replace the S/D placeholders (each appears exactly once).
+            expr.replace(expr.find('S'), 1, "blend_s");
+            expr.replace(expr.find('D'), 1, "blend_d");
+            out += "{\n";
+            out += fmt::format("{} blend_s = (src_bits * {}).{};\n", type,
+                               get_factor(cfg.src_factor), swizzle);
+            out += fmt::format("{} blend_d = (dst_bits * {}).{};\n", type,
+                               get_factor(cfg.dst_factor), swizzle);
+            out += fmt::format(
+                "res.{} = clamp(floor(({}) * (1.0 / 255.0) + (0.5 / 255.0)), 0.0, 255.0);\n",
+                swizzle, expr);
+            out += "}\n";
+        };
+        out += "vec4 res;\n";
+        write_channels(metal_rgb_blend, "xyz", "vec3");
+        write_channels(metal_alpha_blend, "w", "float");
+    } else {
+        // Logic ops on 8-bit channels; the bitwise ones need integers.
+        const std::string_view op = [&]() -> std::string_view {
+            switch (logic_op) {
+            case LogicOp::Clear:
+                return "vec4(0.0)";
+            case LogicOp::Copy:
+                return "src_bits";
+            case LogicOp::Set:
+                return "vec4(255.0)";
+            case LogicOp::CopyInverted:
+                return "vec4(255.0) - src_bits";
+            case LogicOp::Invert:
+                return "vec4(255.0) - dst_bits";
+            case LogicOp::And:
+                return "vec4(src_u & dst_u)";
+            case LogicOp::AndReverse:
+                return "vec4(src_u & ~dst_u & 0xFFu)";
+            case LogicOp::Nand:
+                return "vec4(~(src_u & dst_u) & 0xFFu)";
+            case LogicOp::Or:
+                return "vec4(src_u | dst_u)";
+            case LogicOp::Nor:
+                return "vec4(~(src_u | dst_u) & 0xFFu)";
+            case LogicOp::Xor:
+                return "vec4(src_u ^ dst_u)";
+            case LogicOp::Equiv:
+                return "vec4(~(src_u ^ dst_u) & 0xFFu)";
+            case LogicOp::AndInverted:
+                return "vec4(~src_u & dst_u)";
+            case LogicOp::OrReverse:
+                return "vec4((src_u | ~dst_u) & 0xFFu)";
+            case LogicOp::OrInverted:
+                return "vec4((~src_u | dst_u) & 0xFFu)";
+            default:
+                LOG_CRITICAL(HW_GPU, "Unhandled logic_op {:x}", logic_op);
+                return "src_bits";
+            }
+        }();
+        if (op.find("_u") != std::string_view::npos) {
+            out += "uvec4 src_u = uvec4(src_bits);\nuvec4 dst_u = uvec4(dst_bits);\n";
+        }
+        out += fmt::format("vec4 res = {};\n", op);
+    }
+    // Truncate to the format (floor of a division by a power of two, exact) and output an exact
+    // unorm value q / (2^n - 1), which the fixed-function float -> unorm conversion maps back to
+    // q (the multiplication by the rounded reciprocal is off by less than 2^-14 of a step).
+    if (packed) {
+        out += fmt::format("res = floor(res * {});\n", vec4_of([](u32 n) {
+                               return fmt::format("(1.0 / {}.0)", 1u << (8 - n));
+                           }));
+    }
+    out += fmt::format("color = res * {};\n",
+                       vec4_of([](u32 n) { return fmt::format("(1.0 / {}.0)", (1u << n) - 1); }));
+    out += "}\n";
+}
+
+void FragmentModule::WriteMetalIntegerOutputMerger() {
+    using LogicOp = FramebufferRegs::LogicOp;
+    using BlendEquation = FramebufferRegs::BlendEquation;
+    using BlendFactor = FramebufferRegs::BlendFactor;
+    const bool blend = config.framebuffer.alphablend_enable != 0;
+    const LogicOp logic_op = config.framebuffer.logic_op.Value();
+    if (!blend && logic_op == LogicOp::NoOp) {
+        // Implemented with a zero color write mask (depth/stencil are still written).
+        return;
+    }
+
+    // Bits per channel of the color buffer. The PICA output merger works on 8-bit channels:
+    // the destination is expanded by bit replication and the result truncated to the format.
+    const auto color_format = config.framebuffer.color_format.Value();
+    const std::array<u32, 4> bits = [&]() -> std::array<u32, 4> {
+        switch (color_format) {
+        case FramebufferRegs::ColorFormat::RGB5A1:
+            return {5, 5, 5, 1};
+        case FramebufferRegs::ColorFormat::RGB565:
+            return {5, 6, 5, 8};
+        case FramebufferRegs::ColorFormat::RGBA4:
+            return {4, 4, 4, 4};
+        default:
+            return {8, 8, 8, 8};
+        }
+    }();
+    const bool packed = bits != std::array<u32, 4>{8, 8, 8, 8};
+    if (!blend && logic_op == LogicOp::Copy && !packed) {
+        // The fixed-function conversion of the byte-rounded color is already exact.
+        return;
+    }
+    const bool reads_dest = blend || LogicOpReadsDest(logic_op);
+
+    const auto max_values = fmt::format("vec4({}.0, {}.0, {}.0, {}.0)", (1u << bits[0]) - 1,
+                                        (1u << bits[1]) - 1, (1u << bits[2]) - 1,
+                                        (1u << bits[3]) - 1);
+    out += "{\n";
+    out += "uvec4 src_bits = uvec4(round(clamp(color, 0.0, 1.0) * 255.0));\n";
+    if (reads_dest) {
+        out += fmt::format("uvec4 dst_raw = uvec4(round(subpassLoad(fb_color) * {}));\n",
+                           max_values);
+        constexpr std::array<char, 4> components{'x', 'y', 'z', 'w'};
+        std::array<std::string, 4> expand;
+        for (std::size_t i = 0; i < 4; ++i) {
+            const char c = components[i];
+            if (bits[i] == 8) {
+                expand[i] = fmt::format("dst_raw.{}", c);
+            } else if (bits[i] == 1) {
+                expand[i] = fmt::format("dst_raw.{} * 255u", c);
+            } else {
+                expand[i] = fmt::format("(dst_raw.{0} << {1}u) | (dst_raw.{0} >> {2}u)", c,
+                                        8 - bits[i], 2 * bits[i] - 8);
+            }
+        }
+        if (color_format == FramebufferRegs::ColorFormat::RGB8) {
+            // Formats without alpha read back as opaque, like the PICA.
+            expand[3] = "255u";
+        }
+        out += fmt::format("uvec4 dst_bits = uvec4({}, {}, {}, {});\n", expand[0], expand[1],
+                           expand[2], expand[3]);
+    }
+
+    if (blend) {
+        // Integer blending exactly like the PICA: (src * src_factor op dst * dst_factor) / 255,
+        // truncated, clamped to [0, 255].
+        out += "uvec4 const_bits = uvec4(round(clamp(blend_color, 0.0, 1.0) * 255.0));\n";
+        const auto get_factor = [](BlendFactor factor) -> std::string {
+            switch (factor) {
+            case BlendFactor::Zero:
+                return "uvec4(0u)";
+            case BlendFactor::One:
+                return "uvec4(255u)";
+            case BlendFactor::SourceColor:
+                return "src_bits";
+            case BlendFactor::OneMinusSourceColor:
+                return "(uvec4(255u) - src_bits)";
+            case BlendFactor::DestColor:
+                return "dst_bits";
+            case BlendFactor::OneMinusDestColor:
+                return "(uvec4(255u) - dst_bits)";
+            case BlendFactor::SourceAlpha:
+                return "uvec4(src_bits.w)";
+            case BlendFactor::OneMinusSourceAlpha:
+                return "uvec4(255u - src_bits.w)";
+            case BlendFactor::DestAlpha:
+                return "uvec4(dst_bits.w)";
+            case BlendFactor::OneMinusDestAlpha:
+                return "uvec4(255u - dst_bits.w)";
+            case BlendFactor::ConstantColor:
+                return "const_bits";
+            case BlendFactor::OneMinusConstantColor:
+                return "(uvec4(255u) - const_bits)";
+            case BlendFactor::ConstantAlpha:
+                return "uvec4(const_bits.w)";
+            case BlendFactor::OneMinusConstantAlpha:
+                return "uvec4(255u - const_bits.w)";
+            case BlendFactor::SourceAlphaSaturate:
+                return "uvec4(uvec3(min(src_bits.w, 255u - dst_bits.w)), 255u)";
+            default:
+                LOG_CRITICAL(HW_GPU, "Unknown blend factor {}", factor);
+                return "uvec4(255u)";
+            }
+        };
+        const auto get_equation = [](BlendEquation eq) -> std::string_view {
+            switch (eq) {
+            case BlendEquation::Add:
+                return "(S + D) / 255";
+            case BlendEquation::Subtract:
+                return "(S - D) / 255";
+            case BlendEquation::ReverseSubtract:
+                return "(D - S) / 255";
+            case BlendEquation::Min:
+                return "min(S, D) / 255";
+            case BlendEquation::Max:
+                return "max(S, D) / 255";
+            default:
+                LOG_CRITICAL(HW_GPU, "Unknown blend equation {}", eq);
+                return "(S + D) / 255";
+            }
+        };
+        const auto write_channels = [&](const BlendConfig& cfg, std::string_view swizzle,
+                                        std::string_view type) {
+            const std::string s = fmt::format("{}((src_bits * {}).{})", type,
+                                              get_factor(cfg.src_factor), swizzle);
+            const std::string d = fmt::format("{}((dst_bits * {}).{})", type,
+                                              get_factor(cfg.dst_factor), swizzle);
+            std::string expr{get_equation(cfg.eq)};
+            // Replace the S/D placeholders (each appears exactly once).
+            expr.replace(expr.find('S'), 1, "blend_s");
+            expr.replace(expr.find('D'), 1, "blend_d");
+            out += "{\n";
+            out += fmt::format("{} blend_s = {};\n{} blend_d = {};\n", type, s, type, d);
+            out += fmt::format("res.{} = clamp({}, 0, 255);\n", swizzle, expr);
+            out += "}\n";
+        };
+        out += "ivec4 res;\n";
+        write_channels(metal_rgb_blend, "xyz", "ivec3");
+        write_channels(metal_alpha_blend, "w", "int");
+        out += "uvec4 res_bits = uvec4(res);\n";
+    } else {
+        const std::string_view op = [&]() -> std::string_view {
+            switch (logic_op) {
+            case LogicOp::Clear:
+                return "uvec4(0u)";
+            case LogicOp::And:
+                return "src_bits & dst_bits";
+            case LogicOp::AndReverse:
+                return "src_bits & ~dst_bits";
+            case LogicOp::Copy:
+                return "src_bits";
+            case LogicOp::Set:
+                return "uvec4(255u)";
+            case LogicOp::CopyInverted:
+                return "~src_bits";
+            case LogicOp::Invert:
+                return "~dst_bits";
+            case LogicOp::Nand:
+                return "~(src_bits & dst_bits)";
+            case LogicOp::Or:
+                return "src_bits | dst_bits";
+            case LogicOp::Nor:
+                return "~(src_bits | dst_bits)";
+            case LogicOp::Xor:
+                return "src_bits ^ dst_bits";
+            case LogicOp::Equiv:
+                return "~(src_bits ^ dst_bits)";
+            case LogicOp::AndInverted:
+                return "~src_bits & dst_bits";
+            case LogicOp::OrReverse:
+                return "src_bits | ~dst_bits";
+            case LogicOp::OrInverted:
+                return "~src_bits | dst_bits";
+            default:
+                LOG_CRITICAL(HW_GPU, "Unhandled logic_op {:x}", logic_op);
+                return "src_bits";
+            }
+        }();
+        out += fmt::format("uvec4 res_bits = ({}) & uvec4(0xFFu);\n", op);
+    }
+    // Truncate to the format and output an exact unorm value (q / (2^n - 1)), which the
+    // fixed-function float -> unorm conversion maps back to q.
+    out += fmt::format("color = vec4(res_bits >> uvec4({}u, {}u, {}u, {}u)) / {};\n", 8 - bits[0],
+                       8 - bits[1], 8 - bits[2], 8 - bits[3], max_values);
+    out += "}\n";
+}
+
+void FragmentModule::WriteMetalDepthOutput() {
+    // The PICA truncates the depth value to the depth buffer precision (D16: 16 bits, D24:
+    // 24 bits) while the host conversion to unorm rounds. Writing the truncated value q as the
+    // correctly rounded fraction q / (2^n - 1) makes the stored value (and the depth test) match
+    // bit for bit. D24 is stored as Depth32Float and converted back with rounding, so it is exact
+    // as well.
+    // Fragment shaders use fast math, where a / b is approximate. q comes from one rounded
+    // multiplication, which no math mode changes; the fraction is computed without the division
+    // operator (checked bit for bit against the precise build on the GPU):
+    //  - D24: for 0 < q < 2^24, q / (2^24 - 1) = q * 2^-24 + q * 2^-24 / (2^24 - 1) and the second
+    //    term is in (ulp / 2, ulp] of q * 2^-24, so the correctly rounded result is the float
+    //    following q * 2^-24: an exact multiplication by a power of two and an increment of the
+    //    bits (checked for every q; the same as U24ToDepth in mtl_blit_helper.cpp).
+    //  - D16: precise::divide (see MetalPreciseDivide).
+    if (config.framebuffer.depth_format.Value() == FramebufferRegs::DepthFormat::D16) {
+        out += fmt::format("gl_FragDepth = {}(floor(clamp(depth, 0.0, 1.0) * 65535.0), 65535.0);\n",
+                           MetalPreciseDivide);
+        return;
+    }
+    out += "float depth_q = floor(clamp(depth, 0.0, 1.0) * 16777215.0);\n"
+           "gl_FragDepth = depth_q == 0.0 ? 0.0 : "
+           "uintBitsToFloat(floatBitsToUint(depth_q * (1.0 / 16777216.0)) + 1u);\n";
 }
 
 void FragmentModule::WriteBlending() {
@@ -971,10 +1867,14 @@ void FragmentModule::AppendProcTexShiftOffset(std::string_view v, ProcTexShift m
         out += "0.0";
         break;
     case ProcTexShift::Odd:
-        out += fmt::format("{} * float((int({}) / 2) % 2)", offset, v);
+        out += fmt::format("{} * float({})", offset,
+                           msl ? IntMod(fmt::format("int({}) / 2", v), "2")
+                               : IntMod(fmt::format("(int({}) / 2)", v), "2"));
         break;
     case ProcTexShift::Even:
-        out += fmt::format("{} * float(((int({}) + 1) / 2) % 2)", offset, v);
+        out += fmt::format("{} * float({})", offset,
+                           msl ? IntMod(fmt::format("(int({}) + 1) / 2", v), "2")
+                               : IntMod(fmt::format("((int({}) + 1) / 2)", v), "2"));
         break;
     default:
         LOG_CRITICAL(HW_GPU, "Unknown shift mode {}", mode);
@@ -995,7 +1895,8 @@ void FragmentModule::AppendProcTexClamp(std::string_view var, ProcTexClamp mode)
         out += fmt::format("{0} = fract({0});\n", var);
         break;
     case ProcTexClamp::MirroredRepeat:
-        out += fmt::format("{0} = int({0}) % 2 == 0 ? fract({0}) : 1.0 - fract({0});\n", var);
+        out += fmt::format("{0} = {1} == 0 ? fract({0}) : 1.0 - fract({0});\n", var,
+                           IntMod(fmt::format("int({})", var), "2"));
         break;
     case ProcTexClamp::Pulse:
         out += fmt::format("{0} = {0} > 0.5 ? 1.0 : 0.0;\n", var);
@@ -1061,14 +1962,26 @@ float ProcTexLookupLUT(int offset, float coord) {
     // Noise utility
     if (config.proctex.noise_enable) {
         // See swrasterizer/proctex.cpp for more information about these functions
-        out += R"(
+        // (MSL: no array constructors, and % is smod)
+        out += msl ? R"(
+int ProcTexNoiseRand1D(int v) {
+    const int table[] = {0,4,10,8,4,9,7,12,5,15,13,14,11,15,2,11};
+    return ((smod(v, 9) + 2) * 3 & 0xF) ^ table[(v / 9) & 0xF];
+}
+)"
+                   : R"(
 int ProcTexNoiseRand1D(int v) {
     const int table[] = int[](0,4,10,8,4,9,7,12,5,15,13,14,11,15,2,11);
     return ((v % 9 + 2) * 3 & 0xF) ^ table[(v / 9) & 0xF];
 }
-
+)";
+        out += msl ? R"(
 float ProcTexNoiseRand2D(vec2 point) {
-    const int table[] = int[](10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14);
+    const int table[] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};)"
+                   : R"(
+float ProcTexNoiseRand2D(vec2 point) {
+    const int table[] = int[](10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14);)";
+        out += R"(
     int u2 = ProcTexNoiseRand1D(int(point.x));
     int v2 = ProcTexNoiseRand1D(int(point.y));
     v2 += ((u2 & 3) == 1) ? 4 : 0;
@@ -1101,9 +2014,15 @@ float ProcTexNoiseCoef(vec2 x) {
     out += "vec4 SampleProcTexColor(float lut_coord, int level) {\n";
     out += fmt::format("int lut_width = {} >> level;\n", config.proctex.lut_width);
     // Offsets for level 4-7 seem to be hardcoded
-    out += fmt::format("int lut_offsets[8] = int[]({}, {}, {}, {}, 0xF0, 0xF8, 0xFC, 0xFE);\n",
-                       config.proctex.lut_offset0, config.proctex.lut_offset1,
-                       config.proctex.lut_offset2, config.proctex.lut_offset3);
+    const std::string lut_offsets =
+        fmt::format("{}, {}, {}, {}, 0xF0, 0xF8, 0xFC, 0xFE", config.proctex.lut_offset0,
+                    config.proctex.lut_offset1, config.proctex.lut_offset2,
+                    config.proctex.lut_offset3);
+    if (msl) {
+        out += fmt::format("int lut_offsets[8] = {{{}}};\n", lut_offsets);
+    } else {
+        out += fmt::format("int lut_offsets[8] = int[]({});\n", lut_offsets);
+    }
     out += "int lut_offset = lut_offsets[level];\n";
     // For the color lut, coord=0.0 is lut[offset] and coord=1.0 is lut[offset+width-1]
     out += "lut_coord *= float(lut_width - 1);\n";
@@ -1209,7 +2128,7 @@ float ProcTexNoiseCoef(vec2 x) {
 }
 
 void FragmentModule::DefineExtensions() {
-    if (profile.has_separable_shaders) {
+    if (profile.has_separable_shaders && !msl) {
         out += "#extension GL_ARB_separate_shader_objects : enable\n";
     }
     if (config.framebuffer.shadow_rendering) {
@@ -1247,7 +2166,14 @@ void FragmentModule::DefineExtensions() {
     }
     if (config.framebuffer.requested_rgb_blend.RequiresMinMaxEmulation() ||
         config.framebuffer.requested_alpha_blend.RequiresMinMaxEmulation()) [[unlikely]] {
-        if (profile.has_gl_ext_framebuffer_fetch) {
+        if (profile.is_metal) {
+            if (!metal_output_merger) {
+                // Programmable blending: SPIRV-Cross turns subpass inputs into [[color(0)]].
+                // (WriteMetalOutputMerger does its own blending, WriteBlending is not used.)
+                out += "#define destFactor subpassLoad(fb_color)\n";
+                use_framebuffer_fetch = true;
+            }
+        } else if (profile.has_gl_ext_framebuffer_fetch) {
             out += "#extension GL_EXT_shader_framebuffer_fetch : enable\n";
             out += "#define destFactor color\n";
         } else if (profile.has_gl_arm_framebuffer_fetch) {
@@ -1318,6 +2244,11 @@ void FragmentModule::DefineBindingsVK() {
 
     if (use_blend_fallback) {
         out += "layout(set = 1, binding = 3) uniform sampler2D tex_color;\n";
+    }
+    if (use_framebuffer_fetch) {
+        // Metal only: read as the current color attachment value ([[color(0)]]).
+        out += "layout(input_attachment_index = 0, set = 3, binding = 0) uniform subpassInput "
+               "fb_color;\n";
     }
 
     // Utility textures
@@ -1397,6 +2328,57 @@ uvec2 DecodeShadow(uint pixel) {
     return uvec2(pixel >> 8, pixel & 0xFFu);
 }
 )";
+
+    if (UsesMetalPreciseDivide()) {
+        // Metal::SpirvToMsl replaces the division with precise::divide (correctly rounded with
+        // fast math too), see MetalPreciseDivide. MSL: written directly.
+        out += fmt::format(R"(
+float {}(float mtl_dividend, float mtl_divisor) {{
+    return {};
+}}
+)",
+                           MetalPreciseDivide,
+                           msl ? "precise::divide(mtl_dividend, mtl_divisor)"
+                               : "mtl_dividend / mtl_divisor");
+    }
+
+    if (profile.is_metal && UseMetalIntegerMath()) {
+        // Dot product of the Dot3 combiner operations.
+        out += R"(
+int tev_dot3_int(ivec3 a, ivec3 b) {
+    ivec3 d = ((a * 2 - 255) * (b * 2 - 255) + 128) / 256;
+    return d.x + d.y + d.z;
+}
+)";
+    } else if (profile.is_metal) {
+        // Dot product of the Dot3 combiner operations (SwRenderer::ColorCombine) on
+        // integer-valued floats: the products are integers of magnitude <= 65025, the division by
+        // 256 is exact and trunc() rounds toward zero like the C++ integer division.
+        out += R"(
+float tev_dot3(vec3 a, vec3 b) {
+    vec3 d = trunc(((a * 2.0 - 255.0) * (b * 2.0 - 255.0) + 128.0) * (1.0 / 256.0));
+    return d.x + d.y + d.z;
+}
+)";
+    }
+
+    if (profile.is_metal && user.texel_expansion != 0) {
+        // Metal samples packed 5/6-bit channels as c / 31 or c / 63, the PICA expands them to
+        // 8 bits by bit replication.
+        out += R"(
+vec4 expand_rgb565(vec4 texel) {
+    uvec3 q = uvec3(round(texel.rgb * vec3(31.0, 63.0, 31.0)));
+    q = (q << uvec3(3u, 2u, 3u)) | (q >> uvec3(2u, 4u, 2u));
+    return vec4(vec3(q) / 255.0, texel.a);
+}
+
+vec4 expand_rgb5a1(vec4 texel) {
+    uvec3 q = uvec3(round(texel.rgb * 31.0));
+    q = (q << uvec3(3u)) | (q >> uvec3(2u));
+    return vec4(vec3(q) / 255.0, texel.a);
+}
+)";
+    }
 }
 
 void FragmentModule::DefineLightingHelpers() {
@@ -1680,6 +2662,55 @@ vec4 shadowTextureCube(vec2 uv, float w) {
     }
 }
 
+std::string FragmentModule::WriteMetalTexCoordWrap(u32 texture_unit, const std::string& coord) {
+    using TextureType = TexturingRegs::TextureConfig::TextureType;
+    using WrapMode = TexturingRegs::TextureConfig::WrapMode;
+    const TextureType type =
+        texture_unit == 0 ? config.texture.texture0_type.Value() : TextureType::Texture2D;
+    // Cube lookups use a direction, wrap modes do not apply to it.
+    if (type == TextureType::TextureCube || type == TextureType::ShadowCube) {
+        return coord;
+    }
+
+    const bool projected = type == TextureType::Projection2D;
+    const std::string uv = projected ? fmt::format("({} / texcoord0_w)", coord) : coord;
+    const auto& border = config.texture.texture_border_color[texture_unit];
+    const std::array enable_border{border.enable_s != 0, border.enable_t != 0};
+    const std::array modes{config.texture.requested_wrap[texture_unit].s,
+                           config.texture.requested_wrap[texture_unit].t};
+    constexpr std::array<char, 2> axes{'x', 'y'};
+
+    // ClampToEdge2 and ClampToBorder2 repeat negative coordinates; positive ones clamp to the
+    // edge (done by the sampler) or return the border color. Metal samplers cannot express
+    // that, so it is done here.
+    const auto is_half_repeat = [](WrapMode mode) {
+        return mode == WrapMode::ClampToEdge2 || mode == WrapMode::ClampToBorder2;
+    };
+    for (u32 axis = 0; axis < 2; ++axis) {
+        if (enable_border[axis]) {
+            out += fmt::format("if ({0}.{1} < 0 || {0}.{1} > 1) {{\n"
+                               "return tex_border_color[{2}];\n}}\n",
+                               uv, axes[axis], texture_unit);
+        } else if (modes[axis] == WrapMode::ClampToBorder2) {
+            out += fmt::format("if ({}.{} > 1) {{\nreturn tex_border_color[{}];\n}}\n", uv,
+                               axes[axis], texture_unit);
+        }
+    }
+    if (type != TextureType::Texture2D ||
+        (!is_half_repeat(modes[0]) && !is_half_repeat(modes[1]))) {
+        return coord;
+    }
+
+    out += fmt::format("vec2 wrapped = {};\n", coord);
+    for (u32 axis = 0; axis < 2; ++axis) {
+        if (is_half_repeat(modes[axis])) {
+            out += fmt::format("if (wrapped.{0} < 0) {{\nwrapped.{0} = fract(wrapped.{0});\n}}\n",
+                               axes[axis]);
+        }
+    }
+    return "wrapped";
+}
+
 void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
     out += fmt::format("vec4 sampleTexUnit{}() {{\n", texture_unit);
     if (texture_unit == 0 &&
@@ -1688,7 +2719,15 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         return;
     }
 
-    if (texture_unit < 3) {
+    // Coordinate of the 2D lookups (the LOD is always computed from the interpolated one).
+    std::string coord =
+        fmt::format("texcoord{}", texture_unit == 2 && config.texture.texture2_use_coord1
+                                      ? 1
+                                      : texture_unit);
+
+    if (texture_unit < 3 && profile.is_metal) {
+        coord = WriteMetalTexCoordWrap(texture_unit, coord);
+    } else if (texture_unit < 3) {
         const u32 texcoord_num =
             texture_unit == 2 && config.texture.texture2_use_coord1 ? 1 : texture_unit;
         if (config.texture.texture_border_color[texture_unit].enable_s) {
@@ -1709,19 +2748,40 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         }
     }
 
+    // Applied to the texel of the color lookups (empty for every host but Metal).
+    std::string_view expand_open;
+    std::string_view expand_close;
+    if (profile.is_metal && texture_unit < 3) {
+        switch (user.GetTexelExpansion(texture_unit)) {
+        case UserConfig::TexelExpansion::RGB565:
+            expand_open = "expand_rgb565(";
+            expand_close = ")";
+            break;
+        case UserConfig::TexelExpansion::RGB5A1:
+            expand_open = "expand_rgb5a1(";
+            expand_close = ")";
+            break;
+        default:
+            break;
+        }
+    }
+
     switch (texture_unit) {
     case 0:
         switch (config.texture.texture0_type) {
         case TexturingRegs::TextureConfig::Texture2D:
-            out += "return textureLod(tex0, texcoord0, getLod(texcoord0 * "
-                   "vec2(textureSize(tex0, 0))) + tex_lod_bias[0]);";
+            out += fmt::format("return {}textureLod(tex0, {}, getLod(texcoord0 * "
+                               "vec2(textureSize(tex0, 0))) + tex_lod_bias[0]){};",
+                               expand_open, coord, expand_close);
             break;
         case TexturingRegs::TextureConfig::Projection2D:
             // TODO (wwylele): find the exact LOD formula for projection texture
-            out += "return textureProj(tex0, vec3(texcoord0, texcoord0_w));";
+            out += fmt::format("return {}textureProj(tex0, vec3(texcoord0, texcoord0_w)){};",
+                               expand_open, expand_close);
             break;
         case TexturingRegs::TextureConfig::TextureCube:
-            out += "return texture(tex0, vec3(texcoord0, texcoord0_w));";
+            out += fmt::format("return {}texture(tex0, vec3(texcoord0, texcoord0_w)){};",
+                               expand_open, expand_close);
             break;
         case TexturingRegs::TextureConfig::Shadow2D:
             out += "return shadowTexture(texcoord0, texcoord0_w);";
@@ -1738,16 +2798,19 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         }
         break;
     case 1:
-        out += "return textureLod(tex1, texcoord1, getLod(texcoord1 * vec2(textureSize(tex1, "
-               "0))) + tex_lod_bias[1]);";
+        out += fmt::format("return {}textureLod(tex1, {}, getLod(texcoord1 * "
+                           "vec2(textureSize(tex1, 0))) + tex_lod_bias[1]){};",
+                           expand_open, coord, expand_close);
         break;
     case 2:
         if (config.texture.texture2_use_coord1) {
-            out += "return textureLod(tex2, texcoord1, getLod(texcoord1 * "
-                   "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);";
+            out += fmt::format("return {}textureLod(tex2, {}, getLod(texcoord1 * "
+                               "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]){};",
+                               expand_open, coord, expand_close);
         } else {
-            out += "return textureLod(tex2, texcoord2, getLod(texcoord2 * "
-                   "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);";
+            out += fmt::format("return {}textureLod(tex2, {}, getLod(texcoord2 * "
+                               "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]){};",
+                               expand_open, coord, expand_close);
         }
         break;
     case 3:
@@ -1768,6 +2831,12 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
 std::string GenerateFragmentShader(const FSConfig& config, const UserConfig& user,
                                    const Profile& profile) {
     FragmentModule module{config, user, profile};
+    return module.Generate();
+}
+
+std::string GenerateFragmentShaderMSL(const FSConfig& config, const UserConfig& user,
+                                      const Profile& profile) {
+    FragmentModule module{config, user, profile, true};
     return module.Generate();
 }
 

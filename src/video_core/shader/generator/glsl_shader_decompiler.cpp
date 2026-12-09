@@ -267,10 +267,10 @@ public:
     GLSLGenerator(const std::set<Subroutine>& subroutines, const ProgramCode& program_code,
                   const SwizzleData& swizzle_data, u32 main_offset,
                   const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
-                  bool sanitize_mul)
+                  bool sanitize_mul, bool msl)
         : subroutines(subroutines), program_code(program_code), swizzle_data(swizzle_data),
           main_offset(main_offset), inputreg_getter(inputreg_getter),
-          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul) {
+          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul), msl(msl) {
 
         Generate();
     }
@@ -318,6 +318,15 @@ private:
             UNREACHABLE();
             return "";
         }
+    }
+
+    /// The first `components` components of a 4-component expression. MSL has no truncating
+    /// vector constructors (GLSL vec3(v), vec2(v), ivec2(v)).
+    std::string Truncate(std::string_view type, std::string_view value, u32 components) const {
+        if (msl) {
+            return fmt::format("{}(({}).{})", type, value, std::string_view{"xyzw"}.substr(0, components));
+        }
+        return fmt::format("{}({})", type, value);
     }
 
     /// Generates code representing a source register.
@@ -501,9 +510,12 @@ private:
                 std::string dot;
                 if (opcode == OpCode::Id::DP3) {
                     if (sanitize_mul) {
-                        dot = fmt::format("dot(vec3(sanitize_mul({}, {})), vec3(1.0))", src1, src2);
+                        dot = fmt::format(
+                            "dot({}, vec3(1.0))",
+                            Truncate("vec3", fmt::format("sanitize_mul({}, {})", src1, src2), 3));
                     } else {
-                        dot = fmt::format("dot(vec3({}), vec3({}))", src1, src2);
+                        dot = fmt::format("dot({}, {})", Truncate("vec3", src1, 3),
+                                          Truncate("vec3", src2, 3));
                     }
                 } else {
                     if (sanitize_mul) {
@@ -513,6 +525,10 @@ private:
                                 : std::move(src1);
 
                         dot = fmt::format("dot(sanitize_mul({}, {}), vec4(1.0))", src1_, src2);
+                    } else if (opcode == OpCode::Id::DPH || opcode == OpCode::Id::DPHI) {
+                        // Like the interpreter: src1.w is replaced by 1 (for DPHI src1 is the
+                        // inverted source, as GetSrc1(is_inverted) above).
+                        dot = fmt::format("dot(vec4({}.xyz, 1.0), {})", src1, src2);
                     } else {
                         dot = fmt::format("dot({}, {})", src1, src2);
                     }
@@ -543,7 +559,7 @@ private:
             }
 
             case OpCode::Id::MOVA: {
-                SetDest(swizzle, "address_registers", fmt::format("ivec2({})", src1), 2, 2);
+                SetDest(swizzle, "address_registers", Truncate("ivec2", src1, 2), 2, 2);
                 break;
             }
 
@@ -589,8 +605,9 @@ private:
                     shader.AddLine("conditional_code.y = {}.y {} {}.y;", src1,
                                    cmp_ops.find(op_y)->second.first, src2);
                 } else {
-                    shader.AddLine("conditional_code = {}(vec2({}), vec2({}));",
-                                   cmp_ops.find(op_x)->second.second, src1, src2);
+                    shader.AddLine("conditional_code = {}({}, {});",
+                                   cmp_ops.find(op_x)->second.second, Truncate("vec2", src1, 2),
+                                   Truncate("vec2", src2, 2));
                 }
                 break;
             }
@@ -824,7 +841,8 @@ private:
     }
 
     void Generate() {
-        if (sanitize_mul) {
+        // MSL: sanitize_mul is declared before the shader struct (MslSanitizeMul)
+        if (sanitize_mul && !msl) {
             shader.AddLine("vec4 sanitize_mul(vec4 lhs, vec4 rhs) {{");
             ++shader.scope;
             shader.AddLine("vec4 product = lhs * rhs;");
@@ -842,23 +860,45 @@ private:
         --shader.scope;
         shader.AddLine("}}\n");
 
-        // Add declarations for registers
-        shader.AddLine("bvec2 conditional_code = bvec2(false);");
-        shader.AddLine("ivec3 address_registers = ivec3(0);");
-        for (int i = 0; i < 16; ++i) {
-            shader.AddLine("vec4 reg_tmp{} = vec4(0.0, 0.0, 0.0, 1.0);", i);
+        // Add declarations for registers (MSL: members of the shader struct, initialized by
+        // exec_shader, see msl_prelude.h)
+        constexpr std::string_view conditional_code_init = "bvec2(false)";
+        constexpr std::string_view address_registers_init = "ivec3(0)";
+        constexpr std::string_view reg_tmp_init = "vec4(0.0, 0.0, 0.0, 1.0)";
+        if (msl) {
+            shader.AddLine("bvec2 conditional_code;");
+            shader.AddLine("ivec3 address_registers;");
+            for (int i = 0; i < 16; ++i) {
+                shader.AddLine("vec4 reg_tmp{};", i);
+            }
+        } else {
+            shader.AddLine("bvec2 conditional_code = {};", conditional_code_init);
+            shader.AddLine("ivec3 address_registers = {};", address_registers_init);
+            for (int i = 0; i < 16; ++i) {
+                shader.AddLine("vec4 reg_tmp{} = {};", i, reg_tmp_init);
+            }
         }
         shader.AddNewLine();
 
-        // Add declarations for all subroutines
-        for (const auto& subroutine : subroutines) {
-            shader.AddLine("bool {}();", subroutine.GetName());
+        // Add declarations for all subroutines (MSL: they are member functions of the shader
+        // struct, which cannot be declared twice and see each other anyway)
+        if (!msl) {
+            for (const auto& subroutine : subroutines) {
+                shader.AddLine("bool {}();", subroutine.GetName());
+            }
+            shader.AddNewLine();
         }
-        shader.AddNewLine();
 
         // Add the main entry point
         shader.AddLine("bool exec_shader() {{");
         ++shader.scope;
+        if (msl) {
+            shader.AddLine("conditional_code = {};", conditional_code_init);
+            shader.AddLine("address_registers = {};", address_registers_init);
+            for (int i = 0; i < 16; ++i) {
+                shader.AddLine("reg_tmp{} = {};", i, reg_tmp_init);
+            }
+        }
         CallSubroutine(GetSubroutine(main_offset, PROGRAM_END));
         --shader.scope;
         shader.AddLine("}}\n");
@@ -924,18 +964,27 @@ private:
     const RegGetter& inputreg_getter;
     const RegGetter& outputreg_getter;
     const bool sanitize_mul;
+    const bool msl;
 
     ShaderWriter shader;
 };
 
+std::string_view MslSanitizeMul() {
+    return R"(inline vec4 sanitize_mul(vec4 lhs, vec4 rhs) {
+    vec4 product = lhs * rhs;
+    return mix(product, mix(mix(vec4(0.0), product, isnan(rhs)), product, isnan(lhs)), isnan(product));
+}
+)";
+}
+
 std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData& swizzle_data,
                              u32 main_offset, const RegGetter& inputreg_getter,
-                             const RegGetter& outputreg_getter, bool sanitize_mul) {
+                             const RegGetter& outputreg_getter, bool sanitize_mul, bool msl) {
 
     try {
         auto subroutines = ControlFlowAnalyzer(program_code, main_offset).MoveSubroutines();
         GLSLGenerator generator(subroutines, program_code, swizzle_data, main_offset,
-                                inputreg_getter, outputreg_getter, sanitize_mul);
+                                inputreg_getter, outputreg_getter, sanitize_mul, msl);
         return generator.MoveShaderCode();
     } catch (const DecompileFail& exception) {
         LOG_INFO(HW_GPU, "Shader decompilation failed: {}", exception.what());

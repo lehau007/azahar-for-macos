@@ -3,12 +3,16 @@
 // Refer to the LICENSE.txt file included.
 
 #include <string_view>
+#include <tuple>
+#include <vector>
 #include <fmt/format.h>
 
 #include "video_core/pica/regs_rasterizer.h"
 #include "video_core/shader/generator/glsl_shader_decompiler.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
+#include "video_core/shader/generator/msl_prelude.h"
 #include "video_core/shader/generator/shader_gen.h"
+#include "video_core/shader/generator/shader_uniforms.h"
 
 using VSOutputAttributes = Pica::RasterizerRegs::VSOutputAttributes;
 
@@ -78,6 +82,36 @@ constexpr std::string_view PositionOutput =
     "    gl_Position = vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w);\n";
 #endif
 
+/// Metal only: vertex snapping helper (see GetVSUniformBlock).
+constexpr std::string_view SnapToPicaSubpixelsDef = R"(
+// The PICA rasterizer works on 12.4 fixed point screen coordinates (rounded to 1/16 pixel).
+// Snapping the vertices to that grid makes the host GPU rasterize and interpolate the same
+// triangles. The viewport corner is an integer, so it does not affect the snapping.
+vec4 SnapToPicaSubpixels(vec4 vtx_pos) {
+    if (vtx_pos.w > 0.0 && pica_viewport_half.x > 0.0 && pica_viewport_half.y > 0.0) {
+        vec2 screen = (vtx_pos.xy / vtx_pos.w + 1.0) * pica_viewport_half;
+        screen = floor(screen * 16.0 + 0.5) / 16.0;
+        vtx_pos.xy = (screen / pica_viewport_half - 1.0) * vtx_pos.w;
+    }
+    return vtx_pos;
+}
+)";
+
+/// Metal only: the vs_data block with the PICA viewport half size (stored in the std140 padding
+/// after flip_viewport, so the layout of the other members is unchanged) and the vertex snapping
+/// helper. The other backends keep using VSUniformBlockDef unchanged.
+static std::string GetVSUniformBlock(bool snap_vertices) {
+    std::string block{VSUniformBlockDef};
+    if (!snap_vertices) {
+        return block;
+    }
+    constexpr std::string_view anchor = "    bool flip_viewport;\n";
+    block.replace(block.find(anchor), anchor.size(),
+                  "    bool flip_viewport;\n    vec2 pica_viewport_half;\n");
+    block += SnapToPicaSubpixelsDef;
+    return block;
+}
+
 static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_planes,
                                                  bool separable_shader) {
     std::string out;
@@ -116,7 +150,10 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
     return out;
 }
 
-std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader) {
+static std::string TrivialVertexMainBody(bool use_clip_planes, bool snap_vertices);
+
+std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader,
+                                        bool snap_vertices) {
     std::string out;
     if (separable_shader) {
         out += "#extension GL_ARB_separate_shader_objects : enable\n";
@@ -135,11 +172,15 @@ std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_sha
                     ATTRIBUTE_TEXCOORD2, ATTRIBUTE_TEXCOORD0_W, ATTRIBUTE_NORMQUAT, ATTRIBUTE_VIEW);
 
     out += GetVertexInterfaceDeclaration(true, use_clip_planes, separable_shader);
-    out += VSUniformBlockDef;
+    out += GetVSUniformBlock(snap_vertices);
 
-    out += R"(
-void main() {
-    primary_color = vert_color;
+    out += "\nvoid main() {\n";
+    out += TrivialVertexMainBody(use_clip_planes, snap_vertices);
+    return out;
+}
+
+static std::string TrivialVertexMainBody(bool use_clip_planes, bool snap_vertices) {
+    std::string out = R"(    primary_color = vert_color;
     texcoord0 = vert_texcoord0;
     texcoord1 = vert_texcoord1;
     texcoord2 = vert_texcoord2;
@@ -147,7 +188,11 @@ void main() {
     normquat = vert_normquat;
     view = vert_view;
     vec4 vtx_pos = SanitizeVertex(vert_position);
-    if (flip_viewport) {
+)";
+    if (snap_vertices) {
+        out += "    vtx_pos = SnapToPicaSubpixels(vtx_pos);\n";
+    }
+    out += R"(    if (flip_viewport) {
         vtx_pos.y = -vtx_pos.y;
     }
 )";
@@ -179,6 +224,94 @@ std::string_view MakeLoadPrefix(AttribLoadFlags flag) {
     return "";
 }
 
+/// The GetVertexQuaternion and EmitVtx functions of the programmable vertex shader.
+static std::string VertexEmitFunctions(const PicaVSConfig& config, const ExtraVSConfig& extra) {
+    std::string out;
+    const auto semantic_maps = config.state.gs_state.GetSemanticMaps();
+
+    const auto semantic = [&state = config.state, &semantic_maps](
+                              VSOutputAttributes::Semantic slot_semantic) -> std::string {
+        const u32 slot = static_cast<u32>(slot_semantic);
+        const u32 attrib = semantic_maps[slot].attribute_index;
+        const u32 comp = semantic_maps[slot].component_index;
+        if (attrib < state.gs_state.gs_output_attributes_count) {
+            return fmt::format("vs_out_attr{}.{}", attrib, "xyzw"[comp]);
+        }
+        return "1.0";
+    };
+
+    out += "vec4 GetVertexQuaternion() {\n";
+    out += "    return vec4(" + semantic(VSOutputAttributes::QUATERNION_X) + ", " +
+           semantic(VSOutputAttributes::QUATERNION_Y) + ", " +
+           semantic(VSOutputAttributes::QUATERNION_Z) + ", " +
+           semantic(VSOutputAttributes::QUATERNION_W) + ");\n";
+    out += "}\n\n";
+
+    out += "void EmitVtx() {\n";
+    out += "    vec4 vtx_pos = vec4(" + semantic(VSOutputAttributes::POSITION_X) + ", " +
+           semantic(VSOutputAttributes::POSITION_Y) + ", " +
+           semantic(VSOutputAttributes::POSITION_Z) + ", " +
+           semantic(VSOutputAttributes::POSITION_W) + ");\n";
+    out += "    vtx_pos = SanitizeVertex(vtx_pos);\n";
+    if (extra.snap_vertices) {
+        out += "    vtx_pos = SnapToPicaSubpixels(vtx_pos);\n";
+    }
+    out += "    if (flip_viewport) {\n";
+    out += "        vtx_pos.y = -vtx_pos.y;\n";
+    out += "    }\n";
+    out += PositionOutput;
+    if (extra.use_clip_planes) {
+        out += "    gl_ClipDistance[0] = -vtx_pos.z;\n"; // fixed PICA clipping plane z <= 0
+        out += "    if (enable_clip1) {\n";
+        out += "        gl_ClipDistance[1] = dot(clip_coef, vtx_pos);\n";
+        out += "    } else {\n";
+        out += "        gl_ClipDistance[1] = 0.0;\n";
+        out += "    }\n\n";
+    }
+
+    out += "    normquat = GetVertexQuaternion();\n";
+    out += "    vec4 vtx_color = vec4(" + semantic(VSOutputAttributes::COLOR_R) + ", " +
+           semantic(VSOutputAttributes::COLOR_G) + ", " +
+           semantic(VSOutputAttributes::COLOR_B) + ", " +
+           semantic(VSOutputAttributes::COLOR_A) + ");\n";
+    out += "    primary_color = min(abs(vtx_color), vec4(1.0));\n\n";
+
+    out += "    texcoord0 = vec2(" + semantic(VSOutputAttributes::TEXCOORD0_U) + ", " +
+           semantic(VSOutputAttributes::TEXCOORD0_V) + ");\n";
+    out += "    texcoord1 = vec2(" + semantic(VSOutputAttributes::TEXCOORD1_U) + ", " +
+           semantic(VSOutputAttributes::TEXCOORD1_V) + ");\n\n";
+
+    out += "    texcoord0_w = " + semantic(VSOutputAttributes::TEXCOORD0_W) + ";\n";
+    out += "    view = vec3(" + semantic(VSOutputAttributes::VIEW_X) + ", " +
+           semantic(VSOutputAttributes::VIEW_Y) + ", " + semantic(VSOutputAttributes::VIEW_Z) +
+           ");\n\n";
+
+    out += "    texcoord2 = vec2(" + semantic(VSOutputAttributes::TEXCOORD2_U) + ", " +
+           semantic(VSOutputAttributes::TEXCOORD2_V) + ");\n\n";
+    out += "}\n";
+    return out;
+}
+
+/// The body of main() of the programmable vertex shader, after "void main() {".
+static std::string VertexMainBody(const std::array<bool, 16>& used_regs, const PicaVSConfig& config,
+                                  const ExtraVSConfig& extra) {
+    std::string out;
+    for (std::size_t i = 0; i < used_regs.size(); ++i) {
+        if (used_regs[i]) {
+            out += fmt::format("vs_in_reg{0} = vec4(vs_in_typed_reg{0});\n", i);
+            if (True(extra.load_flags[i] & AttribLoadFlags::ZeroW)) {
+                out += fmt::format("vs_in_reg{0}.w = 0;\n", i);
+            }
+        }
+    }
+    for (u32 i = 0; i < config.state.num_outputs; ++i) {
+        out += fmt::format("    vs_out_attr{} = vec4(0.0, 0.0, 0.0, 1.0);\n", i);
+    }
+    out += "\n    exec_shader();\n    EmitVtx();\n}\n\n";
+
+    return out;
+}
+
 std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& config,
                                  const ExtraVSConfig& extra) {
     const bool separable_shader = extra.separable_shader;
@@ -189,7 +322,7 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
     }
 
     out += VSPicaUniformBlockDef;
-    out += VSUniformBlockDef;
+    out += GetVSUniformBlock(extra.snap_vertices);
 
     std::array<bool, 16> used_regs{};
     const auto get_input_reg = [&used_regs](u32 reg) {
@@ -243,86 +376,241 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
             out += fmt::format("vec4 vs_out_attr{};\n", i);
         }
 
-        const auto semantic_maps = config.state.gs_state.GetSemanticMaps();
-
-        const auto semantic = [&state = config.state, &semantic_maps](
-                                  VSOutputAttributes::Semantic slot_semantic) -> std::string {
-            const u32 slot = static_cast<u32>(slot_semantic);
-            const u32 attrib = semantic_maps[slot].attribute_index;
-            const u32 comp = semantic_maps[slot].component_index;
-            if (attrib < state.gs_state.gs_output_attributes_count) {
-                return fmt::format("vs_out_attr{}.{}", attrib, "xyzw"[comp]);
-            }
-            return "1.0";
-        };
-
-        out += "vec4 GetVertexQuaternion() {\n";
-        out += "    return vec4(" + semantic(VSOutputAttributes::QUATERNION_X) + ", " +
-               semantic(VSOutputAttributes::QUATERNION_Y) + ", " +
-               semantic(VSOutputAttributes::QUATERNION_Z) + ", " +
-               semantic(VSOutputAttributes::QUATERNION_W) + ");\n";
-        out += "}\n\n";
-
-        out += "void EmitVtx() {\n";
-        out += "    vec4 vtx_pos = vec4(" + semantic(VSOutputAttributes::POSITION_X) + ", " +
-               semantic(VSOutputAttributes::POSITION_Y) + ", " +
-               semantic(VSOutputAttributes::POSITION_Z) + ", " +
-               semantic(VSOutputAttributes::POSITION_W) + ");\n";
-        out += "    vtx_pos = SanitizeVertex(vtx_pos);\n";
-        out += "    if (flip_viewport) {\n";
-        out += "        vtx_pos.y = -vtx_pos.y;\n";
-        out += "    }\n";
-        out += PositionOutput;
-        if (extra.use_clip_planes) {
-            out += "    gl_ClipDistance[0] = -vtx_pos.z;\n"; // fixed PICA clipping plane z <= 0
-            out += "    if (enable_clip1) {\n";
-            out += "        gl_ClipDistance[1] = dot(clip_coef, vtx_pos);\n";
-            out += "    } else {\n";
-            out += "        gl_ClipDistance[1] = 0.0;\n";
-            out += "    }\n\n";
-        }
-
-        out += "    normquat = GetVertexQuaternion();\n";
-        out += "    vec4 vtx_color = vec4(" + semantic(VSOutputAttributes::COLOR_R) + ", " +
-               semantic(VSOutputAttributes::COLOR_G) + ", " +
-               semantic(VSOutputAttributes::COLOR_B) + ", " +
-               semantic(VSOutputAttributes::COLOR_A) + ");\n";
-        out += "    primary_color = min(abs(vtx_color), vec4(1.0));\n\n";
-
-        out += "    texcoord0 = vec2(" + semantic(VSOutputAttributes::TEXCOORD0_U) + ", " +
-               semantic(VSOutputAttributes::TEXCOORD0_V) + ");\n";
-        out += "    texcoord1 = vec2(" + semantic(VSOutputAttributes::TEXCOORD1_U) + ", " +
-               semantic(VSOutputAttributes::TEXCOORD1_V) + ");\n\n";
-
-        out += "    texcoord0_w = " + semantic(VSOutputAttributes::TEXCOORD0_W) + ";\n";
-        out += "    view = vec3(" + semantic(VSOutputAttributes::VIEW_X) + ", " +
-               semantic(VSOutputAttributes::VIEW_Y) + ", " + semantic(VSOutputAttributes::VIEW_Z) +
-               ");\n\n";
-
-        out += "    texcoord2 = vec2(" + semantic(VSOutputAttributes::TEXCOORD2_U) + ", " +
-               semantic(VSOutputAttributes::TEXCOORD2_V) + ");\n\n";
-        out += "}\n";
+        out += VertexEmitFunctions(config, extra);
     }
 
     out += "bool exec_shader();\n\n";
 
     out += "\nvoid main() {\n";
-    for (std::size_t i = 0; i < used_regs.size(); ++i) {
-        if (used_regs[i]) {
-            out += fmt::format("vs_in_reg{0} = vec4(vs_in_typed_reg{0});\n", i);
-            if (True(extra.load_flags[i] & AttribLoadFlags::ZeroW)) {
-                out += fmt::format("vs_in_reg{0}.w = 0;\n", i);
-            }
-        }
-    }
-    for (u32 i = 0; i < config.state.num_outputs; ++i) {
-        out += fmt::format("    vs_out_attr{} = vec4(0.0, 0.0, 0.0, 1.0);\n", i);
-    }
-    out += "\n    exec_shader();\n    EmitVtx();\n}\n\n";
+    out += VertexMainBody(used_regs, config, extra);
 
     out += program_source;
 
     return out;
+}
+
+namespace {
+
+/// A vertex shader output (fragment shader input).
+struct Varying {
+    std::string_view glsl_type;
+    std::string_view msl_type;
+    std::string_view name;
+    u32 location;
+};
+
+constexpr std::array<Varying, 7> Varyings{{
+    {"vec4", "float4", "primary_color", ATTRIBUTE_COLOR},
+    {"vec2", "float2", "texcoord0", ATTRIBUTE_TEXCOORD0},
+    {"vec2", "float2", "texcoord1", ATTRIBUTE_TEXCOORD1},
+    {"vec2", "float2", "texcoord2", ATTRIBUTE_TEXCOORD2},
+    {"float", "float", "texcoord0_w", ATTRIBUTE_TEXCOORD0_W},
+    {"vec4", "float4", "normquat", ATTRIBUTE_NORMQUAT},
+    {"vec3", "float3", "view", ATTRIBUTE_VIEW},
+}};
+
+/// MSL: the vertex uniform blocks with the std140 layout of the GLSL ones (GLSL bools are uints)
+/// and, in namespace glsl, the EPSILON_Z constant, the macros naming the members of the
+/// anonymous vs_data block, sanitize_mul if `sanitize_mul` and the start of the shader struct.
+std::string MslVertexDeclarations(bool snap_vertices, bool pica_uniforms, bool sanitize_mul) {
+    std::vector<std::pair<std::string_view, std::string_view>> vs_data{
+        {"uint", "enable_clip1"},
+        {"uint", "flip_viewport"},
+    };
+    if (snap_vertices) {
+        // Stored in the std140 padding after flip_viewport, see GetVSUniformBlock.
+        vs_data.emplace_back("float2", "pica_viewport_half");
+    }
+    vs_data.emplace_back("float4", "clip_coef");
+#ifdef ENABLE_FREECAM
+    vs_data.emplace_back("float4x4", "freecam_matrix");
+    vs_data.emplace_back("uint", "freecam_skip_2d");
+#endif
+
+    std::string out;
+    if (pica_uniforms) {
+        out += fmt::format("struct vs_pica_data {{\n    uint b;\n    uint4 i[4];\n    float4 f[96];\n}};\n"
+                           "static_assert(sizeof(vs_pica_data) == {}, \"vs_pica_data layout\");\n\n",
+                           sizeof(VSPicaUniformData));
+    }
+    out += "struct vs_data {\n";
+    for (const auto& [type, name] : vs_data) {
+        out += fmt::format("    {} {};\n", type, name);
+    }
+    out += fmt::format("}};\nstatic_assert(sizeof(vs_data) == {}, \"vs_data layout\");\n\n",
+                       sizeof(VSUniformData));
+    out += "namespace glsl {\n\n";
+
+    // EPSILON_Z of VSUniformBlockDef as a program scope constant.
+    const std::string_view def = VSUniformBlockDef;
+    const std::size_t epsilon = def.find("const vec2 EPSILON_Z");
+    const std::size_t epsilon_end = def.find('\n', epsilon) + 1;
+    out += fmt::format("constant {}\n", def.substr(epsilon + 6, epsilon_end - epsilon - 6));
+    for (const auto& [type, name] : vs_data) {
+        out += fmt::format("#define {0} vs_uniforms.{0}\n", name);
+    }
+    out += '\n';
+    if (sanitize_mul) {
+        out += MslSanitizeMul();
+    }
+    out += MSL::AlwaysInlineBegin;
+    out += "struct VertexShader {\n";
+    return out;
+}
+
+/// MSL: members of the shader struct holding the outputs. Not initialized (see msl_prelude.h):
+/// shader_main writes all of them.
+std::string MslVertexOutputMembers(bool use_clip_planes) {
+    std::string out;
+    for (const Varying& varying : Varyings) {
+        out += fmt::format("{} {};\n", varying.glsl_type, varying.name);
+    }
+    out += "vec4 gl_Position;\n";
+    if (use_clip_planes) {
+        out += "float gl_ClipDistance[2];\n";
+    }
+    return out;
+}
+
+/// MSL: the helper functions of VSUniformBlockDef (SanitizeVertex, ApplyFreeCam) and the vertex
+/// snapping helper, as members of the shader struct.
+std::string MslVertexHelpers(bool snap_vertices) {
+    const std::string_view def = VSUniformBlockDef;
+    std::string out{def.substr(def.find('\n', def.find("const vec2 EPSILON_Z")) + 1)};
+    if (snap_vertices) {
+        out += SnapToPicaSubpixelsDef;
+    }
+    return out;
+}
+
+/// MSL: closes the shader struct and writes the entry point. `inputs` are the vertex attributes
+/// (type, name, location), `buffers` the uniform block parameters of the entry point and `init`
+/// the initializers of the first members of the struct.
+std::string MslVertexEntryPoint(bool use_clip_planes,
+                                const std::vector<std::tuple<std::string, std::string, u32>>& inputs,
+                                std::string_view buffers, std::string_view init) {
+    std::string out = "};\n";
+    out += MSL::AlwaysInlineEnd;
+    out += "\n} // namespace glsl\n\nstruct main0_out {\n";
+    for (const Varying& varying : Varyings) {
+        out += fmt::format("    {} {} [[user(locn{})]];\n", varying.msl_type, varying.name,
+                           varying.location);
+    }
+    // Invariant like the GLSL gl_Position on Apple GPUs (see GetVertexInterfaceDeclaration).
+    out += "    float4 gl_Position [[position, invariant]];\n";
+    if (use_clip_planes) {
+        // The clip distances are also passed as varyings, like SPIRV-Cross does.
+        out += "    float gl_ClipDistance [[clip_distance]] [2];\n"
+               "    float gl_ClipDistance_0 [[user(clip0)]];\n"
+               "    float gl_ClipDistance_1 [[user(clip1)]];\n";
+    }
+    out += "};\n\nstruct main0_in {\n";
+    std::string input_init;
+    for (const auto& [type, name, location] : inputs) {
+        out += fmt::format("    {} {} [[attribute({})]];\n", type, name, location);
+        input_init += fmt::format(", in.{}", name);
+    }
+    out += "};\n\n";
+    out += fmt::format("vertex main0_out main0(main0_in in [[stage_in]], {}) {{\n", buffers);
+    out += fmt::format("    glsl::VertexShader shader{{{}{}}};\n", init, input_init);
+    out += "    shader.shader_main();\n    main0_out out = {};\n";
+    for (const Varying& varying : Varyings) {
+        out += fmt::format("    out.{0} = shader.{0};\n", varying.name);
+    }
+    out += "    out.gl_Position = shader.gl_Position;\n";
+    if (use_clip_planes) {
+        out += "    out.gl_ClipDistance[0] = shader.gl_ClipDistance[0];\n"
+               "    out.gl_ClipDistance[1] = shader.gl_ClipDistance[1];\n"
+               "    out.gl_ClipDistance_0 = out.gl_ClipDistance[0];\n"
+               "    out.gl_ClipDistance_1 = out.gl_ClipDistance[1];\n";
+    }
+    out += "    return out;\n}\n";
+    return out;
+}
+
+} // Anonymous namespace
+
+std::string GenerateTrivialVertexShaderMSL(bool use_clip_planes, bool snap_vertices) {
+    std::string out = MslVertexDeclarations(snap_vertices, false, false);
+    out += "constant vs_data& vs_uniforms;\n";
+    const std::vector<std::tuple<std::string, std::string, u32>> inputs{
+        {"float4", "vert_position", ATTRIBUTE_POSITION},
+        {"float4", "vert_color", ATTRIBUTE_COLOR},
+        {"float2", "vert_texcoord0", ATTRIBUTE_TEXCOORD0},
+        {"float2", "vert_texcoord1", ATTRIBUTE_TEXCOORD1},
+        {"float2", "vert_texcoord2", ATTRIBUTE_TEXCOORD2},
+        {"float", "vert_texcoord0_w", ATTRIBUTE_TEXCOORD0_W},
+        {"float4", "vert_normquat", ATTRIBUTE_NORMQUAT},
+        {"float3", "vert_view", ATTRIBUTE_VIEW},
+    };
+    for (const auto& [type, name, location] : inputs) {
+        out += fmt::format("{} {};\n", type, name);
+    }
+    out += MslVertexOutputMembers(use_clip_planes);
+    out += MslVertexHelpers(snap_vertices);
+    out += "\nvoid shader_main() {\n";
+    out += TrivialVertexMainBody(use_clip_planes, snap_vertices);
+    out += MslVertexEntryPoint(use_clip_planes, inputs, "constant vs_data& vs_uniforms [[buffer(1)]]",
+                               "vs_uniforms");
+    return MSL::Prelude(out) + out;
+}
+
+std::string GenerateVertexShaderMSL(const ShaderSetup& setup, const PicaVSConfig& config,
+                                    const ExtraVSConfig& extra) {
+    ASSERT(!extra.use_geometry_shader);
+    std::array<bool, 16> used_regs{};
+    const auto get_input_reg = [&used_regs](u32 reg) {
+        ASSERT(reg < 16);
+        used_regs[reg] = true;
+        return fmt::format("vs_in_reg{}", reg);
+    };
+    const auto get_output_reg = [&](u32 reg) -> std::string {
+        ASSERT(reg < 16);
+        if (config.state.output_map[reg] < config.state.num_outputs) {
+            return fmt::format("vs_out_attr{}", config.state.output_map[reg]);
+        }
+        return "";
+    };
+    const std::string program_source =
+        DecompileProgram(setup.GetProgramCode(), setup.GetSwizzleData(), config.state.main_offset,
+                         get_input_reg, get_output_reg, extra.sanitize_mul, true);
+    if (program_source.empty()) {
+        return "";
+    }
+
+    std::string out = MslVertexDeclarations(extra.snap_vertices, true, extra.sanitize_mul);
+    out += "constant vs_pica_data& uniforms;\nconstant vs_data& vs_uniforms;\n";
+    std::vector<std::tuple<std::string, std::string, u32>> inputs;
+    for (u32 i = 0; i < used_regs.size(); ++i) {
+        if (used_regs[i]) {
+            const std::string_view prefix = MakeLoadPrefix(extra.load_flags[i]);
+            out += fmt::format("{}vec4 vs_in_typed_reg{};\n", prefix, i);
+            inputs.emplace_back(prefix == "i"   ? "int4"
+                                : prefix == "u" ? "uint4"
+                                                : "float4",
+                                fmt::format("vs_in_typed_reg{}", i), i);
+        }
+    }
+    out += MslVertexOutputMembers(extra.use_clip_planes);
+    // Written by shader_main before they are read (VertexMainBody).
+    for (u32 i = 0; i < used_regs.size(); ++i) {
+        if (used_regs[i]) {
+            out += fmt::format("vec4 vs_in_reg{};\n", i);
+        }
+    }
+    for (u32 i = 0; i < config.state.num_outputs; ++i) {
+        out += fmt::format("vec4 vs_out_attr{};\n", i);
+    }
+    out += MslVertexHelpers(extra.snap_vertices);
+    out += VertexEmitFunctions(config, extra);
+    out += "\nvoid shader_main() {\n";
+    out += VertexMainBody(used_regs, config, extra);
+    out += program_source;
+    out += MslVertexEntryPoint(extra.use_clip_planes, inputs,
+                               "constant vs_pica_data& uniforms [[buffer(0)]], "
+                               "constant vs_data& vs_uniforms [[buffer(1)]]",
+                               "uniforms, vs_uniforms");
+    return MSL::Prelude(out) + out;
 }
 
 static std::string GetGSCommonSource(const PicaGSConfigState& state,

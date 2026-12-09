@@ -150,6 +150,8 @@ CMAKE_DEPENDENT_OPTION(ENABLE_SOFTWARE_RENDERER "Enables the software renderer" 
 CMAKE_DEPENDENT_OPTION(ENABLE_OPENGL "Enables the OpenGL renderer" ${DEFAULT_ENABLE_OPENGL} "NOT APPLE" OFF)
 # NetBSD doesn't support Vulkan yet, remove this check when it does.
 CMAKE_DEPENDENT_OPTION(ENABLE_VULKAN "Enables the Vulkan renderer" ON "NOT (BSD MATCHES \"NetBSD\")" OFF)
+# The Metal renderer reuses the SPIR-V shader generators of the Vulkan backend.
+CMAKE_DEPENDENT_OPTION(ENABLE_METAL "Enables the native Metal renderer" ON "APPLE AND NOT IOS AND ENABLE_VULKAN AND NOT ENABLE_LIBRETRO" OFF)
 
 option(ENABLE_DISCORD_RPC "Enables Discord Rich Presence" OFF)
 

@@ -73,6 +73,13 @@ struct FramebufferConfig {
         BitField<6, 4, Pica::FramebufferRegs::LogicOp> logic_op;
         BitField<10, 1, u32> shadow_rendering;
         BitField<11, 1, u32> alphablend_enable;
+        // Color and depth buffer formats. Only filled by backends that emulate the output merger
+        // in the fragment shader (Metal: blending and logic ops through framebuffer fetch, exact
+        // truncation to the color and depth formats). Always zero for the other backends, so
+        // their configs, hashes and disk caches are unchanged (not part of StructHash for the
+        // same reason).
+        BitField<12, 3, Pica::FramebufferRegs::ColorFormat> color_format;
+        BitField<15, 2, Pica::FramebufferRegs::DepthFormat> depth_format;
     };
     BlendConfig requested_rgb_blend{};
     BlendConfig requested_alpha_blend{};
@@ -381,8 +388,25 @@ struct ProcTexConfig {
 static_assert(std::has_unique_object_representations_v<ProcTexConfig>);
 
 union UserConfig {
+    /// Host formats whose sampled texels the shader has to expand like the PICA does.
+    enum class TexelExpansion : u32 {
+        None = 0,
+        RGB565 = 1,
+        RGB5A1 = 2,
+    };
+
     u32 raw{};
     BitField<0, 1, u32> use_custom_normal;
+    /// Metal only: 2 bits per texture unit (TexelExpansion), see GetTexelExpansion.
+    BitField<1, 6, u32> texel_expansion;
+
+    TexelExpansion GetTexelExpansion(u32 unit) const {
+        return static_cast<TexelExpansion>((texel_expansion >> (unit * 2)) & 3);
+    }
+
+    void SetTexelExpansion(u32 unit, TexelExpansion expansion) {
+        texel_expansion.Assign(texel_expansion | (static_cast<u32>(expansion) << (unit * 2)));
+    }
 
     // Whether a FSConfig + UserConfig combination can be
     // cached to disk. Right now, this is true if the

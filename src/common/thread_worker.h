@@ -75,6 +75,23 @@ public:
         }
     }
 
+    ~StatefulThreadWorker() {
+        // Workers wait on `condition` with their stop token, but the stop callback of
+        // std::condition_variable_any (libc++) notifies without holding queue_mutex. A stop
+        // request that lands between a worker's predicate check and its wait is then lost and
+        // joining the thread hangs forever. Request the stop ourselves and notify while
+        // synchronized with queue_mutex so every worker either sees the stop flag or is already
+        // waiting and receives the notification.
+        for (auto& thread : threads) {
+            thread.request_stop();
+        }
+        {
+            std::scoped_lock lock{queue_mutex};
+        }
+        condition.notify_all();
+        // The jthreads are joined when `threads` is destroyed.
+    }
+
     StatefulThreadWorker& operator=(const StatefulThreadWorker&) = delete;
     StatefulThreadWorker(const StatefulThreadWorker&) = delete;
 
