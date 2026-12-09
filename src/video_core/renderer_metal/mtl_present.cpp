@@ -91,7 +91,17 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& window_, const Instance& insta
 PresentWindow::~PresentWindow() {
     // Frames still queued are dropped; a presentation in progress completes first.
     if (present_thread.joinable()) {
+        // The present thread waits on frame_cv with its stop token, but the stop callback of
+        // std::condition_variable_any (libc++) notifies without holding queue_mutex. A stop
+        // request that lands between the thread's predicate check and its wait is then lost
+        // and the join hangs forever. Request the stop, synchronize with queue_mutex and notify
+        // ourselves, so the thread either sees the stop flag or is already waiting and receives
+        // the notification (as StatefulThreadWorker does).
         present_thread.request_stop();
+        {
+            std::scoped_lock lock{queue_mutex};
+        }
+        frame_cv.notify_all();
         present_thread.join();
     }
     AutoreleasePool pool;

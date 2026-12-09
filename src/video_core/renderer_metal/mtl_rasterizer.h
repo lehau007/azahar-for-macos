@@ -123,12 +123,20 @@ private:
     /// Builds the vertex layout of the PICA attribute loaders (no memory is written yet).
     void SetupVertexLayout();
 
-    /// Copies the vertex arrays and the fixed attributes into the stream buffer.
-    void UploadVertexArrays();
+    /// Copies the vertex arrays, the fixed attributes and the index buffer of a hardware draw
+    /// into the stream buffer with a single mapping, so that a wrap of the ring cannot submit
+    /// the tick between them. Returns the number of indices; 0 when the draw needs no index
+    /// buffer.
+    u32 UploadVertexData(bool is_indexed, u32& index_offset);
+
+    /// Copies the vertex arrays into `dst`, the stream buffer memory at `dst_offset`.
+    void WriteVertexArrays(u8* dst, u32 dst_offset, u32 vertex_num);
+
+    /// Number of indices of a hardware draw; 0 when the draw needs no index buffer.
+    [[nodiscard]] u32 IndexCount(bool is_indexed) const;
 
     /// Writes the index buffer of a hardware draw (rebased, u32, fans converted to lists).
-    /// Returns the number of indices; 0 when the draw needs no index buffer.
-    u32 UploadIndices(bool is_indexed, u32& index_offset);
+    void WriteIndices(bool is_indexed, u32* indices);
 
     /// Layout of the vertices produced by the software vertex shader (HardwareVertex).
     void MakeSoftwareVertexLayout();

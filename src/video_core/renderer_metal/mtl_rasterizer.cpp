@@ -266,9 +266,14 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
     MTL::DepthStencilState* depth_stencil_state =
         pipeline_cache.GetDepthStencilState(depth_stencil);
 
-    // 4. Stream buffer uploads. Vertex/index data goes last so that nothing can submit the
-    //    command buffer between their Commit() and the draw being recorded (the draw must be
-    //    recorded in the tick its data was committed in).
+    // 4. Stream buffer uploads. Every range the draw reads must be committed in the tick the
+    //    draw is recorded in: a committed range is only guarded by the tick it was committed
+    //    in. A Map() that wraps a ring waits for the ranges of its previous lap and submits the
+    //    current tick if one of them belongs to it. The vertex data (vertex arrays, fixed
+    //    attributes and indices, or the software vertices) is therefore uploaded with a single
+    //    mapping, made after the LUTs; if that mapping submitted the tick, the LUTs are
+    //    uploaded again in the new tick. Nothing after that can submit the command buffer
+    //    before the draw is recorded.
     SyncLightingLuts();
     SyncProcTexLuts();
     if (accelerate && pica.vs_setup.uniforms_dirty) {
@@ -276,17 +281,29 @@ void RasterizerMetal::Draw(bool accelerate, bool is_indexed) {
         pica.vs_setup.uniforms_dirty = false;
     }
 
+    const u64 lut_tick = scheduler.CurrentTick();
     u32 index_count = 0;
     u32 index_offset = 0;
     if (accelerate) {
-        UploadVertexArrays();
-        index_count = UploadIndices(is_indexed, index_offset);
+        index_count = UploadVertexData(is_indexed, index_offset);
     } else {
         const u32 vertex_size = static_cast<u32>(vertex_batch.size() * sizeof(HardwareVertex));
         auto [buffer, offset, _] = stream_buffer.Map(vertex_size, VERTEX_DATA_ALIGNMENT);
         std::memcpy(buffer, vertex_batch.data(), vertex_size);
         stream_buffer.Commit(vertex_size);
         binding_offsets[0] = offset;
+    }
+
+    const u64 draw_tick = scheduler.CurrentTick();
+    if (draw_tick != lut_tick) {
+        // The vertex data was committed after the submission, in draw_tick. The LUT syncs see
+        // that their tables were uploaded in an older tick and upload them again. They cannot
+        // submit draw_tick: their rings committed nothing in it yet, so every range they may
+        // wait for belongs to an already submitted tick.
+        SyncLightingLuts();
+        SyncProcTexLuts();
+        ASSERT_MSG(scheduler.CurrentTick() == draw_tick,
+                   "LUT upload submitted the tick of the draw's vertex data");
     }
 
     // 5. Record the draw: everything is captured by value, the textures that the rasterizer
@@ -683,83 +700,90 @@ void RasterizerMetal::SetupVertexLayout() {
     ++layout.binding_count;
 }
 
-void RasterizerMetal::UploadVertexArrays() {
+u32 RasterizerMetal::UploadVertexData(bool is_indexed, u32& index_offset) {
     const u32 vertex_num = vertex_info.vs_input_index_max - vertex_info.vs_input_index_min + 1;
 
-    u32 total_size = 0;
+    // Layout of the single mapping: vertex arrays, fixed attributes, indices, each sub-range
+    // aligned to VERTEX_DATA_ALIGNMENT (relative to the mapping, which is aligned as well).
+    u32 arrays_size = 0;
     for (const LoaderUpload& upload : loader_uploads) {
-        total_size += Common::AlignUp<u32>(upload.dst_stride * vertex_num, VERTEX_DATA_ALIGNMENT);
+        arrays_size += Common::AlignUp<u32>(upload.dst_stride * vertex_num, VERTEX_DATA_ALIGNMENT);
     }
+    const u32 fixed_offset = arrays_size;
+    const u32 indices_offset =
+        Common::AlignUp<u32>(fixed_offset + fixed_attribute_bytes, VERTEX_DATA_ALIGNMENT);
+    const u32 index_count = IndexCount(is_indexed);
+    const u32 total_size = indices_offset + index_count * static_cast<u32>(sizeof(u32));
 
-    if (total_size > 0) {
-        auto [array_ptr, array_offset, _] = stream_buffer.Map(total_size, VERTEX_DATA_ALIGNMENT);
-        u32 buffer_offset = 0;
-        for (std::size_t binding = 0; binding < loader_uploads.size(); ++binding) {
-            const LoaderUpload& upload = loader_uploads[binding];
-            u8* dst_ptr = array_ptr + buffer_offset;
-            const u32 data_size = upload.src_stride * vertex_num;
-
-            const MemoryRef src_ref = memory.GetPhysicalRef(upload.src_addr);
-            const u8* src_ptr = src_ref.GetPtr();
-            u32 available = src_ptr ? static_cast<u32>(std::min<u64>(src_ref.GetSize(), data_size))
-                                    : 0;
-            if (available < data_size) {
-                LOG_ERROR(Render,
-                          "Vertex buffer size {} exceeds available space {} at address {:#010X}",
-                          data_size, available, upload.src_addr);
-                std::memset(dst_ptr, 0, upload.dst_stride * vertex_num);
-            }
-            const u32 available_vertices = available / upload.src_stride;
-
-            if (!upload.repack && upload.dst_stride == upload.src_stride) {
-                std::memcpy(dst_ptr, src_ptr, available_vertices * upload.src_stride);
-            } else if (!upload.repack) {
-                for (u32 vertex = 0; vertex < available_vertices; vertex++) {
-                    std::memcpy(dst_ptr + vertex * upload.dst_stride,
-                                src_ptr + vertex * upload.src_stride, upload.src_stride);
-                }
-            } else {
-                for (u32 vertex = 0; vertex < available_vertices; vertex++) {
-                    const u8* src_vertex = src_ptr + vertex * upload.src_stride;
-                    u8* dst_vertex = dst_ptr + vertex * upload.dst_stride;
-                    for (u32 i = 0; i < upload.num_attributes; ++i) {
-                        const u32 size = std::min<u32>(
-                            upload.sizes[i],
-                            upload.src_stride - std::min<u32>(upload.src_offsets[i],
-                                                              upload.src_stride));
-                        std::memcpy(dst_vertex + upload.dst_offsets[i],
-                                    src_vertex + upload.src_offsets[i], size);
-                    }
-                }
-            }
-
-            binding_offsets[binding] = array_offset + buffer_offset;
-            buffer_offset +=
-                Common::AlignUp<u32>(upload.dst_stride * vertex_num, VERTEX_DATA_ALIGNMENT);
-        }
-        stream_buffer.Commit(buffer_offset);
+    auto [ptr, offset, _] = stream_buffer.Map(total_size, VERTEX_DATA_ALIGNMENT);
+    WriteVertexArrays(ptr, offset, vertex_num);
+    std::memcpy(ptr + fixed_offset, fixed_attributes.data(), fixed_attribute_bytes);
+    binding_offsets[loader_uploads.size()] = offset + fixed_offset;
+    if (index_count > 0) {
+        WriteIndices(is_indexed, reinterpret_cast<u32*>(ptr + indices_offset));
+        index_offset = offset + indices_offset;
     }
-
-    auto [fixed_ptr, fixed_offset, _] =
-        stream_buffer.Map(fixed_attribute_bytes, VERTEX_DATA_ALIGNMENT);
-    std::memcpy(fixed_ptr, fixed_attributes.data(), fixed_attribute_bytes);
-    stream_buffer.Commit(fixed_attribute_bytes);
-    binding_offsets[loader_uploads.size()] = fixed_offset;
+    stream_buffer.Commit(total_size);
+    return index_count;
 }
 
-u32 RasterizerMetal::UploadIndices(bool is_indexed, u32& index_offset) {
-    const auto topology = regs.pipeline.triangle_topology.Value();
-    const bool is_fan = topology == TriangleTopology::Fan;
+void RasterizerMetal::WriteVertexArrays(u8* dst, u32 dst_offset, u32 vertex_num) {
+    u32 buffer_offset = 0;
+    for (std::size_t binding = 0; binding < loader_uploads.size(); ++binding) {
+        const LoaderUpload& upload = loader_uploads[binding];
+        u8* dst_ptr = dst + buffer_offset;
+        const u32 data_size = upload.src_stride * vertex_num;
+
+        const MemoryRef src_ref = memory.GetPhysicalRef(upload.src_addr);
+        const u8* src_ptr = src_ref.GetPtr();
+        u32 available = src_ptr ? static_cast<u32>(std::min<u64>(src_ref.GetSize(), data_size)) : 0;
+        if (available < data_size) {
+            LOG_ERROR(Render,
+                      "Vertex buffer size {} exceeds available space {} at address {:#010X}",
+                      data_size, available, upload.src_addr);
+            std::memset(dst_ptr, 0, upload.dst_stride * vertex_num);
+        }
+        const u32 available_vertices = available / upload.src_stride;
+
+        if (!upload.repack && upload.dst_stride == upload.src_stride) {
+            std::memcpy(dst_ptr, src_ptr, available_vertices * upload.src_stride);
+        } else if (!upload.repack) {
+            for (u32 vertex = 0; vertex < available_vertices; vertex++) {
+                std::memcpy(dst_ptr + vertex * upload.dst_stride,
+                            src_ptr + vertex * upload.src_stride, upload.src_stride);
+            }
+        } else {
+            for (u32 vertex = 0; vertex < available_vertices; vertex++) {
+                const u8* src_vertex = src_ptr + vertex * upload.src_stride;
+                u8* dst_vertex = dst_ptr + vertex * upload.dst_stride;
+                for (u32 i = 0; i < upload.num_attributes; ++i) {
+                    const u32 size = std::min<u32>(
+                        upload.sizes[i], upload.src_stride - std::min<u32>(upload.src_offsets[i],
+                                                                           upload.src_stride));
+                    std::memcpy(dst_vertex + upload.dst_offsets[i],
+                                src_vertex + upload.src_offsets[i], size);
+                }
+            }
+        }
+
+        binding_offsets[binding] = dst_offset + buffer_offset;
+        buffer_offset +=
+            Common::AlignUp<u32>(upload.dst_stride * vertex_num, VERTEX_DATA_ALIGNMENT);
+    }
+}
+
+u32 RasterizerMetal::IndexCount(bool is_indexed) const {
+    const bool is_fan = regs.pipeline.triangle_topology == TriangleTopology::Fan;
     if (!is_indexed && !is_fan) {
         return 0;
     }
-
     const u32 count = regs.pipeline.num_vertices;
-    const u32 index_count = is_fan ? (count >= 3 ? (count - 2) * 3 : 0) : count;
-    if (index_count == 0) {
-        return 0;
-    }
+    return is_fan ? (count >= 3 ? (count - 2) * 3 : 0) : count;
+}
 
+void RasterizerMetal::WriteIndices(bool is_indexed, u32* indices) {
+    const bool is_fan = regs.pipeline.triangle_topology == TriangleTopology::Fan;
+    const u32 count = regs.pipeline.num_vertices;
     const u32 base = vertex_info.vs_input_index_min;
     const bool index_u16 = regs.pipeline.index_array.format != 0;
     const u8* index_data =
@@ -784,9 +808,6 @@ u32 RasterizerMetal::UploadIndices(bool is_indexed, u32& index_offset) {
         return index - base;
     };
 
-    const u32 size = index_count * sizeof(u32);
-    auto [ptr, offset, _] = stream_buffer.Map(size, VERTEX_DATA_ALIGNMENT);
-    u32* indices = reinterpret_cast<u32*>(ptr);
     if (is_fan) {
         // Fan (v0, v1, v2), (v0, v2, v3), ... as a list, same winding as the PICA assembler.
         const u32 first = fetch(0);
@@ -800,9 +821,6 @@ u32 RasterizerMetal::UploadIndices(bool is_indexed, u32& index_offset) {
             indices[i] = fetch(i);
         }
     }
-    stream_buffer.Commit(size);
-    index_offset = offset;
-    return index_count;
 }
 
 void RasterizerMetal::MakeSoftwareVertexLayout() {
