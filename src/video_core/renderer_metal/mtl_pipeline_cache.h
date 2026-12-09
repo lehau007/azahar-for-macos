@@ -5,6 +5,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -12,6 +14,7 @@
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "common/hash.h"
+#include "common/thread_worker.h"
 #include "video_core/pica/regs_framebuffer.h"
 #include "video_core/pica/regs_pipeline.h"
 #include "video_core/pica/regs_rasterizer.h"
@@ -46,7 +49,7 @@ class Scheduler;
  *     the data must be laid out with Common::AlignUp(byte_count, 4) strides, like Vulkan with
  *     GetMinVertexStrideAlignment() == 4) and 4-byte aligned attribute offsets are recommended.
  *     Software VS path: the trivial VS takes Float attributes at ATTRIBUTE_* locations.
- *  2. Shaders:
+ *  2. Shaders (futures, see "Asynchronous creation" below):
  *       const Shader* vs = cache.GetProgrammableVertexShader(regs, setup, layout);
  *       if (!vs) -> fall back to the software VS (AccelerateDrawBatch returns false);
  *       or     vs = cache.GetTrivialVertexShader();
@@ -57,7 +60,10 @@ class Scheduler;
  *  3. Pipeline: fill a PipelineInfo (zeroed by its constructor) with blending (PICA enums, same
  *     fields as Vulkan's BlendingState, color_write_mask in PICA bit order R=1 G=2 B=4 A=8),
  *     the Metal pixel formats of the bound attachments and the vertex layout, then
- *       encoder->setRenderPipelineState(cache.GetRenderPipeline(*vs, *fs, info));
+ *       const Pipeline* pipeline = cache.GetRenderPipeline(*vs, *fs, info); // null = cannot draw
+ *     and, in the recorded closure (recording thread):
+ *       pipeline->Wait(); if (!pipeline->state) skip the draw (the failure was logged);
+ *       encoder->setRenderPipelineState(pipeline->state.get());
  *     Use PipelineCache::QueryBlendEmulation to fill rgb/alpha_blend_emulation (min/max with
  *     non-trivial factors is done in the fragment shader, the pipeline then blends One/Zero).
  *     Logic op: Metal has none. When blending is disabled the fragment shader emulates
@@ -75,9 +81,25 @@ class Scheduler;
  *  6. Topology: Metal has no triangle fans: convert fans to lists (or indexed lists) before
  *     drawing. Pipelines are created for the triangle topology class.
  *
- * Returned raw pointers (Shader*, MTL::RenderPipelineState*, MTL::DepthStencilState*) stay valid
- * for the lifetime of the PipelineCache. All lookups are thread-safe (internal mutexes, no global
- * state); compilation currently happens synchronously on the calling thread, outside the locks.
+ * Returned raw pointers (Shader*, Pipeline*, MTL::DepthStencilState*) stay valid for the lifetime
+ * of the PipelineCache. All lookups are thread-safe (internal mutexes, no global state).
+ *
+ * Asynchronous creation (like the Vulkan pipeline cache)
+ * -----------------------------------------------------
+ * Shaders and render pipelines are futures: lookups return them immediately and newLibrary /
+ * newRenderPipelineState run on two worker pools (shader and pipeline workers, each
+ * max(hardware_concurrency, 2) / 2 threads, as in Vulkan). The draw waits for its pipeline on the
+ * scheduler's recording thread, so the emulation thread never waits for a compilation and the
+ * shaders of a frame compile concurrently. Generated source:
+ *  - vertex shaders: the PICA program is decompiled to MSL on the calling thread (cheap, and its
+ *    success decides between the hardware and the software vertex shader path; the source hash
+ *    also identifies programs shared by several configurations);
+ *  - fragment shaders: generated in the compilation job (like Vulkan's shader workers).
+ * A Metal compilation failure is only known once the job ran: it is logged and the draws that
+ * use the shader are skipped (later lookups of a known failure return null as before).
+ * AZAHAR_MTL_TEST_COMPILE_DELAY_MS (read at construction) adds that many milliseconds to every
+ * shader compilation job (stand-in for a cold macOS shader cache in tests).
+ * AZAHAR_MTL_EXP_SYNC_RECORD=1 (read at construction) compiles synchronously in the lookups.
  */
 
 constexpr u32 MAX_VERTEX_ATTRIBUTES = 16;
@@ -167,12 +189,57 @@ union DepthStencilState {
 };
 static_assert(sizeof(DepthStencilState) == sizeof(u64));
 
-/// A compiled shader. `function` is null when compilation failed (`error` says why); such shaders
-/// are cached too (so a failing config is not recompiled every draw) but never returned.
-struct Shader {
+/// Completion flag of an object created asynchronously. Its other fields may only be read once
+/// IsDone() returned true or Wait() returned.
+class AsyncHandle {
+public:
+    [[nodiscard]] bool IsDone() const noexcept {
+        return done.load(std::memory_order_acquire);
+    }
+
+    void Wait() const {
+        if (IsDone()) {
+            return;
+        }
+        std::unique_lock lock{mutex};
+        condvar.wait(lock, [this] { return done.load(std::memory_order_acquire); });
+    }
+
+    void MarkDone() {
+        {
+            std::scoped_lock lock{mutex};
+            done.store(true, std::memory_order_release);
+        }
+        condvar.notify_all();
+    }
+
+private:
+    mutable std::mutex mutex;
+    mutable std::condition_variable condvar;
+    std::atomic_bool done{false};
+};
+
+/// A shader (future). `id` is known immediately; once done, `function` is null when compilation
+/// failed (`error` says why). Failed shaders are cached too (so a failing config is not
+/// recompiled every draw).
+struct Shader : AsyncHandle {
     u64 id{};
     Ref<MTL::Function> function;
     std::string error;
+
+    /// True once the shader is known to have failed.
+    [[nodiscard]] bool Failed() const noexcept {
+        return IsDone() && !function;
+    }
+};
+
+/// A render pipeline state (future). Once done, `state` is null when creation failed (logged).
+struct Pipeline : AsyncHandle {
+    Ref<MTL::RenderPipelineState> state;
+
+    [[nodiscard]] bool Failed() const noexcept {
+        return IsDone() && !state;
+    }
 };
 
 /// Encoder state helpers (cull mode and winding are not part of Metal pipelines).
@@ -202,26 +269,30 @@ public:
     [[nodiscard]] Pica::Shader::Generator::ExtraVSConfig CalcExtraConfig(
         const Pica::Shader::Generator::PicaVSConfig& config) const;
 
-    /// Returns the programmable VS for the current PICA program, compiling it on a miss.
-    /// `layout` provides the attribute formats (they select the shader input types).
-    /// Returns null if the program cannot be translated (use the software VS path).
+    /// Returns the programmable VS for the current PICA program, queueing its compilation on a
+    /// miss. `layout` provides the attribute formats (they select the shader input types).
+    /// Returns null if the program cannot be translated or is known to have failed to compile
+    /// (use the software VS path).
     [[nodiscard]] const Shader* GetProgrammableVertexShader(const Pica::RegsInternal& regs,
                                                             Pica::ShaderSetup& setup,
                                                             const VertexLayout& layout);
 
-    /// Pass-through VS for software-processed vertices (compiled at construction).
+    /// Pass-through VS for software-processed vertices (queued at construction). Null if it
+    /// failed to compile.
     [[nodiscard]] const Shader* GetTrivialVertexShader() const noexcept;
 
-    /// Returns the fragment shader for the current PICA state, compiling it on a miss.
+    /// Returns the fragment shader for the current PICA state, queueing its compilation on a
+    /// miss. Null if it is known to have failed to compile.
     [[nodiscard]] const Shader* GetFragmentShader(const Pica::RegsInternal& regs,
                                                   const Pica::Shader::UserConfig& user);
     [[nodiscard]] const Shader* GetFragmentShader(const Pica::Shader::FSConfig& config,
                                                   const Pica::Shader::UserConfig& user);
 
-    /// Returns (creating on a miss) the render pipeline for a shader pair and static state.
-    /// Returns null on failure (logged).
-    [[nodiscard]] MTL::RenderPipelineState* GetRenderPipeline(const Shader& vs, const Shader& fs,
-                                                              const PipelineInfo& info);
+    /// Returns the render pipeline for a shader pair and static state, queueing its creation on
+    /// a miss (it waits for the shaders on a pipeline worker). Null if it is known to have
+    /// failed (logged).
+    [[nodiscard]] const Pipeline* GetRenderPipeline(const Shader& vs, const Shader& fs,
+                                                    const PipelineInfo& info);
 
     /// Returns (creating on a miss) the depth-stencil state object.
     [[nodiscard]] MTL::DepthStencilState* GetDepthStencilState(DepthStencilState state);
@@ -239,6 +310,17 @@ public:
     [[nodiscard]] std::size_t NumShaders() const;
 
 private:
+    /// Runs a shader compilation job: on a shader worker, or inline in synchronous mode.
+    /// `compile` returns the ShaderCompileResult; the job marks `shader` done.
+    template <typename Func>
+    void QueueShader(Shader* shader, std::string_view what, Func&& compile);
+
+    /// Stores a compilation result into a shader and marks it done.
+    void CompleteShader(Shader& shader, ShaderCompileResult&& result, std::string_view what) const;
+
+    /// Sleeps for the test compile delay, if any.
+    void CompileDelay() const;
+
     Ref<MTL::RenderPipelineState> BuildRenderPipeline(const Shader& vs, const Shader& fs,
                                                       const PipelineState& state) const;
     Ref<MTL::DepthStencilState> BuildDepthStencilState(DepthStencilState state) const;
@@ -247,6 +329,9 @@ private:
     const Instance& instance;
     Scheduler& scheduler;
     Pica::Shader::Profile profile{};
+    u32 compile_delay_ms{};
+    bool async_compile{};
+    std::atomic_bool shutting_down{false};
 
     std::unique_ptr<Shader> trivial_vertex_shader;
 
@@ -259,10 +344,14 @@ private:
     std::unordered_map<u64, std::unique_ptr<Shader>> fragment_shaders;
 
     mutable std::mutex pipeline_mutex;
-    std::unordered_map<u64, Ref<MTL::RenderPipelineState>> render_pipelines;
+    std::unordered_map<u64, std::unique_ptr<Pipeline>> render_pipelines;
 
     mutable std::mutex depth_stencil_mutex;
     std::unordered_map<u64, Ref<MTL::DepthStencilState>> depth_stencil_states;
+
+    /// Declared last: destroyed (joined) first, while everything the jobs use still exists.
+    std::unique_ptr<Common::ThreadWorker> shader_workers;
+    std::unique_ptr<Common::ThreadWorker> pipeline_workers;
 };
 
 } // namespace Metal

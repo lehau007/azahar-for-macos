@@ -480,63 +480,86 @@ void BlitHelper::Draw(Program program, const Region& dst, const Params& params,
     if (dst.rect.GetWidth() == 0 || dst.rect.GetHeight() == 0) {
         return;
     }
-    AutoreleasePool pool;
     MTL::Texture* target = dst.texture;
     const MTL::PixelFormat format = target->pixelFormat();
     const bool is_depth = IsDepthFormat(format);
     const bool has_stencil = HasStencil(format);
 
-    MTL::RenderPassDescriptor* pass = MTL::RenderPassDescriptor::renderPassDescriptor();
-    const auto setup = [&](MTL::RenderPassAttachmentDescriptor* attachment) {
-        attachment->setTexture(target);
-        attachment->setLevel(dst.level);
-        attachment->setSlice(dst.slice);
-        attachment->setLoadAction(MTL::LoadActionLoad);
-        attachment->setStoreAction(MTL::StoreActionStore);
+    // Recorded by value; the target and the source views are retained by the closure.
+    struct Command {
+        RenderPass pass;
+        MTL::RenderPipelineState* pipeline;
+        MTL::DepthStencilState* depth_stencil;
+        MTL::SamplerState* sampler;
+        MTL::Viewport viewport;
+        MTL::ScissorRect scissor;
+        std::array<Ref<MTL::Texture>, 2> textures;
+        u32 num_textures;
+        bool set_stencil_reference;
+        Params params;
+    };
+    Command command{};
+    const RenderAttachment attachment{
+        .texture = Retain(target),
+        .level = dst.level,
+        .slice = dst.slice,
+        .load = MTL::LoadActionLoad,
+        .store = MTL::StoreActionStore,
     };
     if (is_depth) {
-        setup(pass->depthAttachment());
+        command.pass.depth = attachment;
         if (has_stencil) {
-            setup(pass->stencilAttachment());
+            command.pass.stencil = attachment;
         }
     } else {
-        setup(pass->colorAttachments()->object(0));
+        command.pass.color = attachment;
     }
 
-    MTL::RenderPipelineState* pipeline =
-        GetPipeline(program, is_depth ? MTL::PixelFormatInvalid : format,
-                    is_depth ? format : MTL::PixelFormatInvalid,
-                    has_stencil ? format : MTL::PixelFormatInvalid);
-
-    MTL::RenderCommandEncoder* encoder = scheduler.GetRenderEncoder(pass);
-    encoder->setRenderPipelineState(pipeline);
-    encoder->setDepthStencilState(!is_depth     ? depth_stencil_none.get()
-                                  : has_stencil ? depth_stencil_write.get()
-                                                : depth_write.get());
-    encoder->setCullMode(MTL::CullModeNone);
-    encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
+    command.pipeline = GetPipeline(program, is_depth ? MTL::PixelFormatInvalid : format,
+                                   is_depth ? format : MTL::PixelFormatInvalid,
+                                   has_stencil ? format : MTL::PixelFormatInvalid);
+    command.depth_stencil = !is_depth     ? depth_stencil_none.get()
+                            : has_stencil ? depth_stencil_write.get()
+                                          : depth_write.get();
+    command.sampler = linear ? linear_sampler.get() : nullptr;
 
     const Common::Rectangle<u32>& rect = dst.rect;
     const u32 x = std::min(rect.left, rect.right);
     const u32 y = std::min(rect.bottom, rect.top);
     const u32 width = rect.GetWidth();
     const u32 height = rect.GetHeight();
-    encoder->setViewport(MTL::Viewport{static_cast<double>(x), static_cast<double>(y),
-                                       static_cast<double>(width), static_cast<double>(height),
-                                       0.0, 1.0});
-    encoder->setScissorRect(MTL::ScissorRect{x, y, width, height});
-    if (is_depth && has_stencil) {
-        encoder->setStencilReferenceValue(params.stencil);
-    }
-
+    command.viewport = MTL::Viewport{static_cast<double>(x),     static_cast<double>(y),
+                                     static_cast<double>(width), static_cast<double>(height),
+                                     0.0,                        1.0};
+    command.scissor = MTL::ScissorRect{x, y, width, height};
+    command.set_stencil_reference = is_depth && has_stencil;
+    ASSERT(textures.size() <= command.textures.size());
+    command.num_textures = static_cast<u32>(textures.size());
     for (std::size_t i = 0; i < textures.size(); ++i) {
-        encoder->setFragmentTexture(textures[i], i);
+        command.textures[i] = Retain(textures[i]);
     }
-    if (linear) {
-        encoder->setFragmentSamplerState(linear_sampler.get(), 0);
-    }
-    encoder->setFragmentBytes(&params, sizeof(params), 0);
-    encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger{0}, NS::UInteger{3});
+    command.params = params;
+
+    scheduler.Record([command = std::move(command)](CommandContext& ctx) {
+        MTL::RenderCommandEncoder* encoder = ctx.RenderEncoder(command.pass);
+        encoder->setRenderPipelineState(command.pipeline);
+        encoder->setDepthStencilState(command.depth_stencil);
+        encoder->setCullMode(MTL::CullModeNone);
+        encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
+        encoder->setViewport(command.viewport);
+        encoder->setScissorRect(command.scissor);
+        if (command.set_stencil_reference) {
+            encoder->setStencilReferenceValue(command.params.stencil);
+        }
+        for (u32 i = 0; i < command.num_textures; ++i) {
+            encoder->setFragmentTexture(command.textures[i].get(), i);
+        }
+        if (command.sampler) {
+            encoder->setFragmentSamplerState(command.sampler, 0);
+        }
+        encoder->setFragmentBytes(&command.params, sizeof(command.params), 0);
+        encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger{0}, NS::UInteger{3});
+    });
 }
 
 void BlitHelper::BlitColor(const Region& src, const Region& dst, bool linear) {

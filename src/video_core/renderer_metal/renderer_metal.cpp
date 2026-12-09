@@ -301,17 +301,21 @@ void RendererMetal::FillScreen(Common::Vec3<u8> color, PresentScreen& screen) {
     if (!screen.texture) {
         ConfigureScreenTexture(screen, 1, 1);
     }
-    AutoreleasePool pool;
-    MTL::RenderPassDescriptor* pass = MTL::RenderPassDescriptor::renderPassDescriptor();
-    MTL::RenderPassColorAttachmentDescriptor* attachment = pass->colorAttachments()->object(0);
-    attachment->setTexture(screen.texture.get());
-    attachment->setLoadAction(MTL::LoadActionClear);
-    attachment->setStoreAction(MTL::StoreActionStore);
-    attachment->setClearColor(MTL::ClearColor::Make(color.r() / 255.0, color.g() / 255.0,
-                                                    color.b() / 255.0, 1.0));
+    RenderPass pass;
+    pass.color = RenderAttachment{
+        .texture = screen.texture,
+        .level = 0,
+        .slice = 0,
+        .load = MTL::LoadActionClear,
+        .store = MTL::StoreActionStore,
+    };
+    pass.clear_color =
+        MTL::ClearColor::Make(color.r() / 255.0, color.g() / 255.0, color.b() / 255.0, 1.0);
     // The clear happens when the encoder begins; no draws are needed.
-    static_cast<void>(scheduler.GetRenderEncoder(pass));
-    scheduler.EndEncoding();
+    scheduler.Record([pass = std::move(pass)](CommandContext& ctx) {
+        static_cast<void>(ctx.RenderEncoder(pass));
+        ctx.EndEncoding();
+    });
 
     screen.display = screen.texture;
     screen.texcoords = {0.f, 0.f, 1.f, 1.f};
@@ -416,11 +420,13 @@ void RendererMetal::LoadFBFromMemory(const Pica::FramebufferConfig& framebuffer,
     }
     upload_buffer.Commit(upload_size);
 
-    AutoreleasePool pool;
-    scheduler.GetBlitEncoder()->copyFromBuffer(
-        upload_buffer.Handle(), offset, width * 4, upload_size, MTL::Size::Make(width, height, 1),
-        screen.texture.get(), 0, 0, MTL::Origin::Make(0, 0, 0));
-    scheduler.EndEncoding();
+    scheduler.Record([buffer = upload_buffer.Handle(), offset = offset, width, height, upload_size,
+                      texture = screen.texture](CommandContext& ctx) {
+        ctx.BlitEncoder()->copyFromBuffer(buffer, offset, width * 4, upload_size,
+                                          MTL::Size::Make(width, height, 1), texture.get(), 0, 0,
+                                          MTL::Origin::Make(0, 0, 0));
+        ctx.EndEncoding();
+    });
 
     screen.display = screen.texture;
     screen.texcoords = {0.f, 0.f, 1.f, 1.f};
@@ -438,13 +444,13 @@ std::size_t RendererMetal::PipelineIndex(Settings::StereoRenderOption render_3d)
     }
 }
 
-void RendererMetal::ApplySecondLayerOpacity(MTL::RenderCommandEncoder* encoder, float alpha) {
-    encoder->setBlendColor(0.f, 0.f, 0.f, alpha);
+void RendererMetal::ApplySecondLayerOpacity(float alpha) {
+    // The blend color alpha of the following draws.
+    second_layer_opacity = alpha;
 }
 
-void RendererMetal::DrawSingleScreen(MTL::RenderCommandEncoder* encoder, u32 screen_id_l,
-                                     u32 screen_id_r, float x, float y, float w, float h,
-                                     Layout::DisplayOrientation orientation) {
+void RendererMetal::DrawSingleScreen(u32 screen_id_l, u32 screen_id_r, float x, float y, float w,
+                                     float h, Layout::DisplayOrientation orientation) {
     const PresentScreen& screen_l = screens[screen_id_l];
     const PresentScreen& screen_r = screens[screen_id_r];
     if (!screen_l.display || !screen_r.display) {
@@ -503,16 +509,19 @@ void RendererMetal::DrawSingleScreen(MTL::RenderCommandEncoder* encoder, u32 scr
     draw_info.screen_id_l = static_cast<s32>(screen_id_l);
     draw_info.screen_id_r = static_cast<s32>(screen_id_r);
 
-    encoder->setVertexBytes(vertices.data(), sizeof(vertices), 0);
-    encoder->setVertexBytes(&draw_info, sizeof(draw_info), 1);
-    encoder->setFragmentBytes(&draw_info, sizeof(draw_info), 0);
-    encoder->setFragmentTexture(screen_l.display.get(), 0);
-    encoder->setFragmentTexture(screen_r.display.get(), 1);
-    encoder->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger{0}, NS::UInteger{4});
+    PresentDraw& draw = present_draws.emplace_back();
+    draw.cursor = false;
+    static_assert(sizeof(vertices) <= sizeof(draw.vertices));
+    std::memcpy(draw.vertices.data(), vertices.data(), sizeof(vertices));
+    draw.vertex_bytes = static_cast<u32>(sizeof(vertices));
+    draw.vertex_count = static_cast<u32>(vertices.size());
+    draw.info = draw_info;
+    draw.screen_l = screen_l.display;
+    draw.screen_r = screen_r.display;
+    draw.opacity = second_layer_opacity;
 }
 
-void RendererMetal::DrawTopScreen(MTL::RenderCommandEncoder* encoder,
-                                  const Layout::FramebufferLayout& layout,
+void RendererMetal::DrawTopScreen(const Layout::FramebufferLayout& layout,
                                   const Common::Rectangle<u32>& top_screen) {
     if (!layout.top_screen_enabled) {
         return;
@@ -529,33 +538,33 @@ void RendererMetal::DrawTopScreen(MTL::RenderCommandEncoder* encoder,
     switch (layout.render_3d_mode) {
     case Settings::StereoRenderOption::Off: {
         const u32 eye = static_cast<u32>(Settings::values.mono_render_option.GetValue());
-        DrawSingleScreen(encoder, eye, eye, top_screen_left, top_screen_top, top_screen_width,
+        DrawSingleScreen(eye, eye, top_screen_left, top_screen_top, top_screen_width,
                          top_screen_height, orientation);
         break;
     }
     case Settings::StereoRenderOption::SideBySide: {
-        DrawSingleScreen(encoder, leftside, leftside, top_screen_left / 2, top_screen_top,
+        DrawSingleScreen(leftside, leftside, top_screen_left / 2, top_screen_top,
                          top_screen_width / 2, top_screen_height, orientation);
         draw_info.layer = 1;
-        DrawSingleScreen(encoder, rightside, rightside,
+        DrawSingleScreen(rightside, rightside,
                          static_cast<float>((top_screen_left / 2) + (layout.width / 2)),
                          top_screen_top, top_screen_width / 2, top_screen_height, orientation);
         break;
     }
     case Settings::StereoRenderOption::SideBySideFull: {
-        DrawSingleScreen(encoder, leftside, leftside, top_screen_left, top_screen_top,
+        DrawSingleScreen(leftside, leftside, top_screen_left, top_screen_top,
                          top_screen_width, top_screen_height, orientation);
         draw_info.layer = 1;
-        DrawSingleScreen(encoder, rightside, rightside, top_screen_left + layout.width / 2,
+        DrawSingleScreen(rightside, rightside, top_screen_left + layout.width / 2,
                          top_screen_top, top_screen_width, top_screen_height, orientation);
         break;
     }
     case Settings::StereoRenderOption::CardboardVR: {
-        DrawSingleScreen(encoder, leftside, leftside, top_screen_left, top_screen_top,
+        DrawSingleScreen(leftside, leftside, top_screen_left, top_screen_top,
                          top_screen_width, top_screen_height, orientation);
         draw_info.layer = 1;
         DrawSingleScreen(
-            encoder, rightside, rightside,
+            rightside, rightside,
             static_cast<float>(layout.cardboard.top_screen_right_eye + (layout.width / 2)),
             top_screen_top, top_screen_width, top_screen_height, orientation);
         break;
@@ -563,15 +572,14 @@ void RendererMetal::DrawTopScreen(MTL::RenderCommandEncoder* encoder,
     case Settings::StereoRenderOption::Anaglyph:
     case Settings::StereoRenderOption::Interlaced:
     case Settings::StereoRenderOption::ReverseInterlaced: {
-        DrawSingleScreen(encoder, leftside, rightside, top_screen_left, top_screen_top,
+        DrawSingleScreen(leftside, rightside, top_screen_left, top_screen_top,
                          top_screen_width, top_screen_height, orientation);
         break;
     }
     }
 }
 
-void RendererMetal::DrawBottomScreen(MTL::RenderCommandEncoder* encoder,
-                                     const Layout::FramebufferLayout& layout,
+void RendererMetal::DrawBottomScreen(const Layout::FramebufferLayout& layout,
                                      const Common::Rectangle<u32>& bottom_screen) {
     if (!layout.bottom_screen_enabled) {
         return;
@@ -591,34 +599,34 @@ void RendererMetal::DrawBottomScreen(MTL::RenderCommandEncoder* encoder,
     case Settings::StereoRenderOption::Interlaced:
     case Settings::StereoRenderOption::ReverseInterlaced: {
         // The bottom screen is identical for both eyes.
-        DrawSingleScreen(encoder, 2, 2, bottom_screen_left, bottom_screen_top,
+        DrawSingleScreen(2, 2, bottom_screen_left, bottom_screen_top,
                          bottom_screen_width, bottom_screen_height, orientation);
         break;
     }
     case Settings::StereoRenderOption::SideBySide: {
-        DrawSingleScreen(encoder, 2, 2, bottom_screen_left / 2, bottom_screen_top,
+        DrawSingleScreen(2, 2, bottom_screen_left / 2, bottom_screen_top,
                          bottom_screen_width / 2, bottom_screen_height, orientation);
         draw_info.layer = 1;
-        DrawSingleScreen(encoder, 2, 2,
+        DrawSingleScreen(2, 2,
                          static_cast<float>((bottom_screen_left / 2) + (layout.width / 2)),
                          bottom_screen_top, bottom_screen_width / 2, bottom_screen_height,
                          orientation);
         break;
     }
     case Settings::StereoRenderOption::SideBySideFull: {
-        DrawSingleScreen(encoder, 2, 2, bottom_screen_left, bottom_screen_top,
+        DrawSingleScreen(2, 2, bottom_screen_left, bottom_screen_top,
                          bottom_screen_width, bottom_screen_height, orientation);
         draw_info.layer = 1;
-        DrawSingleScreen(encoder, 2, 2, bottom_screen_left + layout.width / 2, bottom_screen_top,
+        DrawSingleScreen(2, 2, bottom_screen_left + layout.width / 2, bottom_screen_top,
                          bottom_screen_width, bottom_screen_height, orientation);
         break;
     }
     case Settings::StereoRenderOption::CardboardVR: {
-        DrawSingleScreen(encoder, 2, 2, bottom_screen_left, bottom_screen_top,
+        DrawSingleScreen(2, 2, bottom_screen_left, bottom_screen_top,
                          bottom_screen_width, bottom_screen_height, orientation);
         draw_info.layer = 1;
         DrawSingleScreen(
-            encoder, 2, 2,
+            2, 2,
             static_cast<float>(layout.cardboard.bottom_screen_right_eye + (layout.width / 2)),
             bottom_screen_top, bottom_screen_width, bottom_screen_height, orientation);
         break;
@@ -626,8 +634,7 @@ void RendererMetal::DrawBottomScreen(MTL::RenderCommandEncoder* encoder,
     }
 }
 
-void RendererMetal::DrawCursor(MTL::RenderCommandEncoder* encoder,
-                               const Layout::FramebufferLayout& layout) {
+void RendererMetal::DrawCursor(const Layout::FramebufferLayout& layout) {
     const auto cursor = render_window.GetCursorInfo();
     if (!cursor.visible || !layout.bottom_screen_enabled) {
         return;
@@ -673,71 +680,113 @@ void RendererMetal::DrawCursor(MTL::RenderCommandEncoder* encoder,
     };
     // clang-format on
 
-    encoder->setRenderPipelineState(cursor_pipeline.get());
-    encoder->setVertexBytes(vertices, sizeof(vertices), 0);
-    encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger{0}, NS::UInteger{12});
+    PresentDraw& draw = present_draws.emplace_back();
+    draw.cursor = true;
+    static_assert(sizeof(vertices) <= sizeof(draw.vertices));
+    std::memcpy(draw.vertices.data(), vertices, sizeof(vertices));
+    draw.vertex_bytes = static_cast<u32>(sizeof(vertices));
+    draw.vertex_count = 12;
+    draw.opacity = second_layer_opacity;
 }
 
 void RendererMetal::DrawScreens(MTL::Texture* target, const Layout::FramebufferLayout& layout) {
-    AutoreleasePool pool;
     current_pipeline = PipelineIndex(layout.render_3d_mode);
     draw_info.reverse_interlaced =
         layout.render_3d_mode == Settings::StereoRenderOption::ReverseInterlaced;
 
-    MTL::RenderPassDescriptor* pass = MTL::RenderPassDescriptor::renderPassDescriptor();
-    MTL::RenderPassColorAttachmentDescriptor* attachment = pass->colorAttachments()->object(0);
-    attachment->setTexture(target);
-    attachment->setLoadAction(MTL::LoadActionClear);
-    attachment->setStoreAction(MTL::StoreActionStore);
-    attachment->setClearColor(MTL::ClearColor::Make(Settings::values.bg_red.GetValue(),
-                                                    Settings::values.bg_green.GetValue(),
-                                                    Settings::values.bg_blue.GetValue(), 1.0));
-
-    MTL::RenderCommandEncoder* encoder = scheduler.GetRenderEncoder(pass);
-    encoder->setLabel(MakeNSString("Present"));
-    encoder->setRenderPipelineState(present_pipelines[current_pipeline].get());
-    encoder->setCullMode(MTL::CullModeNone);
-    encoder->setViewport(MTL::Viewport{0.0, 0.0, static_cast<double>(target->width()),
-                                       static_cast<double>(target->height()), 0.0, 1.0});
-    encoder->setFragmentSamplerState(
-        samplers[Settings::values.filter_mode.GetValue() ? 0 : 1].get(), 0);
+    RenderPass pass;
+    pass.color = RenderAttachment{
+        .texture = Retain(target),
+        .level = 0,
+        .slice = 0,
+        .load = MTL::LoadActionClear,
+        .store = MTL::StoreActionStore,
+    };
+    pass.clear_color =
+        MTL::ClearColor::Make(Settings::values.bg_red.GetValue(), Settings::values.bg_green.GetValue(),
+                              Settings::values.bg_blue.GetValue(), 1.0);
 
     draw_info.target_size = Common::MakeVec(static_cast<float>(layout.width),
                                             static_cast<float>(layout.height));
     draw_info.layer = 0;
 
+    // The draws are collected here and encoded by one recorded closure.
+    present_draws.clear();
+
     // Apply the initial default opacity value
-    ApplySecondLayerOpacity(encoder, 1.0f);
+    ApplySecondLayerOpacity(1.0f);
 
     const auto& top_screen = layout.top_screen;
     const auto& bottom_screen = layout.bottom_screen;
     if (!Settings::values.swap_screen.GetValue()) {
-        DrawTopScreen(encoder, layout, top_screen);
+        DrawTopScreen(layout, top_screen);
         draw_info.layer = 0;
         if (layout.bottom_opacity < 1) {
-            ApplySecondLayerOpacity(encoder, layout.bottom_opacity);
+            ApplySecondLayerOpacity(layout.bottom_opacity);
         }
-        DrawBottomScreen(encoder, layout, bottom_screen);
+        DrawBottomScreen(layout, bottom_screen);
     } else {
-        DrawBottomScreen(encoder, layout, bottom_screen);
+        DrawBottomScreen(layout, bottom_screen);
         draw_info.layer = 0;
         if (layout.top_opacity < 1) {
-            ApplySecondLayerOpacity(encoder, layout.top_opacity);
+            ApplySecondLayerOpacity(layout.top_opacity);
         }
-        DrawTopScreen(encoder, layout, top_screen);
+        DrawTopScreen(layout, top_screen);
     }
 
     if (layout.additional_screen_enabled) {
         const auto& additional_screen = layout.additional_screen;
         if (!layout.additional_screen_is_bottom) {
-            DrawTopScreen(encoder, layout, additional_screen);
+            DrawTopScreen(layout, additional_screen);
         } else {
-            DrawBottomScreen(encoder, layout, additional_screen);
+            DrawBottomScreen(layout, additional_screen);
         }
     }
 
-    DrawCursor(encoder, layout);
-    scheduler.EndEncoding();
+    DrawCursor(layout);
+
+    const MTL::Viewport viewport{0.0, 0.0, static_cast<double>(target->width()),
+                                 static_cast<double>(target->height()), 0.0, 1.0};
+    scheduler.Record([pass = std::move(pass), viewport,
+                      pipeline = present_pipelines[current_pipeline].get(),
+                      cursor = cursor_pipeline.get(),
+                      sampler = samplers[Settings::values.filter_mode.GetValue() ? 0 : 1].get(),
+                      draws = std::move(present_draws)](CommandContext& ctx) {
+        AutoreleasePool pool;
+        MTL::RenderCommandEncoder* encoder = ctx.RenderEncoder(pass);
+        encoder->setLabel(MakeNSString("Present"));
+        encoder->setRenderPipelineState(pipeline);
+        encoder->setCullMode(MTL::CullModeNone);
+        encoder->setViewport(viewport);
+        encoder->setFragmentSamplerState(sampler, 0);
+        float opacity = -1.0f;
+        bool cursor_bound = false;
+        for (const PresentDraw& draw : draws) {
+            if (draw.opacity != opacity) {
+                opacity = draw.opacity;
+                encoder->setBlendColor(0.f, 0.f, 0.f, opacity);
+            }
+            if (draw.cursor != cursor_bound) {
+                cursor_bound = draw.cursor;
+                encoder->setRenderPipelineState(cursor_bound ? cursor : pipeline);
+            }
+            if (draw.cursor) {
+                encoder->setVertexBytes(draw.vertices.data(), draw.vertex_bytes, 0);
+                encoder->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger{0},
+                                        NS::UInteger{draw.vertex_count});
+                continue;
+            }
+            encoder->setVertexBytes(draw.vertices.data(), draw.vertex_bytes, 0);
+            encoder->setVertexBytes(&draw.info, sizeof(draw.info), 1);
+            encoder->setFragmentBytes(&draw.info, sizeof(draw.info), 0);
+            encoder->setFragmentTexture(draw.screen_l.get(), 0);
+            encoder->setFragmentTexture(draw.screen_r.get(), 1);
+            encoder->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger{0},
+                                    NS::UInteger{draw.vertex_count});
+        }
+        ctx.EndEncoding();
+    });
+    present_draws = {};
 }
 
 void RendererMetal::RenderScreenshot() {
@@ -772,10 +821,13 @@ void RendererMetal::RenderScreenshot() {
     }
 
     DrawScreens(target.get(), layout);
-    scheduler.GetBlitEncoder()->copyFromTexture(
-        target.get(), 0, 0, MTL::Origin::Make(0, 0, 0), MTL::Size::Make(width, height, 1),
-        readback.get(), 0, bytes_per_row, size);
-    // Ensure the copy is fully completed before saving the screenshot
+    scheduler.Record([target, readback, width, height, bytes_per_row, size](CommandContext& ctx) {
+        ctx.BlitEncoder()->copyFromTexture(target.get(), 0, 0, MTL::Origin::Make(0, 0, 0),
+                                           MTL::Size::Make(width, height, 1), readback.get(), 0,
+                                           bytes_per_row, size);
+    });
+    // Ensure the copy is fully completed (every recorded closure executed, the GPU done) before
+    // saving the screenshot
     scheduler.Finish();
 
     // The target is BGRA8, which is what the screenshot consumer (QImage::Format_RGB32) expects.
@@ -818,13 +870,14 @@ void RendererMetal::PresentFrame() {
     scheduler.Flush();
 
     // Queue the presentation frames only now: their presentation command buffers are then
-    // committed after the one that renders them, on the same queue, so Metal's hazard tracking
-    // orders the copy after the rendering without the render thread waiting.
+    // committed after the one that renders them (the hand-off to the present thread is recorded
+    // after the commit), on the same queue, so Metal's hazard tracking orders the copy after the
+    // rendering without the render thread waiting.
     if (main_frame) {
-        main_window.Present(main_frame);
+        main_window.Present(main_frame, scheduler);
     }
     if (second_frame) {
-        second_window->Present(second_frame);
+        second_window->Present(second_frame, scheduler);
     }
     rasterizer.TickFrame();
 }
@@ -872,9 +925,12 @@ bool RendererMetal::ReadLastPresentedFrame(std::vector<u8>& bgra, u32& width, u3
     }
     // Committed after the command buffer that rendered the frame (hazard tracking orders the
     // read after it). The texture is not rendered into again before the next PresentFrame().
-    scheduler.GetBlitEncoder()->copyFromTexture(
-        texture.get(), 0, 0, MTL::Origin::Make(0, 0, 0),
-        MTL::Size::Make(frame_width, frame_height, 1), readback.get(), 0, bytes_per_row, size);
+    scheduler.Record([texture, readback, frame_width, frame_height, bytes_per_row,
+                      size](CommandContext& ctx) {
+        ctx.BlitEncoder()->copyFromTexture(texture.get(), 0, 0, MTL::Origin::Make(0, 0, 0),
+                                           MTL::Size::Make(frame_width, frame_height, 1),
+                                           readback.get(), 0, bytes_per_row, size);
+    });
     scheduler.Finish();
     const u8* data = static_cast<const u8*>(readback->contents());
     bgra.assign(data, data + size);

@@ -9,6 +9,7 @@
 #include <vector>
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/renderer_metal/mtl_pipeline_cache.h"
+#include "video_core/renderer_metal/mtl_scheduler.h"
 #include "video_core/renderer_metal/mtl_stream_buffer.h"
 #include "video_core/renderer_metal/mtl_texture_runtime.h"
 #include "video_core/shader/generator/shader_uniforms.h"
@@ -40,9 +41,9 @@ struct ScreenInfo {
 /// Owner: Agent D (core), Agents E/F (feature sections).
 ///
 /// Draw flow (see Draw()): every step that may touch the rasterizer cache or a stream buffer
-/// (both can end the current encoder or submit the command buffer) runs first; the render encoder
-/// is acquired last and ALL encoder state is bound again for every draw, so nothing is cached
-/// across encoder changes.
+/// (both can record work or submit the command buffer) runs first; the draw is recorded last as
+/// a closure (Scheduler::Record) that captures ALL its encoder state, waits for its pipeline on
+/// the recording thread and binds everything again, so nothing is cached across encoder changes.
 class RasterizerMetal : public VideoCore::RasterizerAccelerated {
 public:
     explicit RasterizerMetal(Memory::MemorySystem& memory, Pica::PicaCore& pica,
@@ -127,9 +128,38 @@ private:
     /// write depth, which Metal rejects without a depth attachment). One per size, never stored.
     MTL::Texture* GetScratchDepthTexture(u32 width, u32 height);
 
-    /// Binds every piece of encoder state needed by the draw.
-    void BindDrawState(MTL::RenderCommandEncoder* encoder, bool accelerate);
-    void BindFragmentResources(MTL::RenderCommandEncoder* encoder);
+    /// Everything a recorded draw encodes, captured by value (see Draw()).
+    struct DrawCommand {
+        RenderPass pass;
+        const Pipeline* pipeline{};
+        MTL::DepthStencilState* depth_stencil{};
+        MTL::Viewport viewport{};
+        MTL::ScissorRect scissor{};
+        MTL::CullMode cull_mode{MTL::CullModeNone};
+        MTL::Winding front_face{MTL::WindingCounterClockwise};
+        u32 stencil_reference{};
+        std::array<float, 4> blend_color{};
+        MTL::Buffer* vertex_buffer{};
+        u32 binding_count{};
+        std::array<u32, MAX_VERTEX_BINDINGS> binding_offsets{};
+        MTL::PrimitiveType primitive{MTL::PrimitiveTypeTriangle};
+        u32 index_count{};
+        u32 index_offset{};
+        u32 vertex_count{};
+        std::array<MTL::Texture*, FragmentResources::NumTextures> textures{};
+        std::array<MTL::SamplerState*, FragmentResources::NumTextures> samplers{};
+        /// References to the textures above that the rasterizer cache may release.
+        std::array<Ref<MTL::Texture>, FragmentResources::NumTextures> keep_alive{};
+        Pica::Shader::Generator::VSPicaUniformData vs_pica_data{};
+        std::array<u8, sizeof(Pica::Shader::Generator::VSUniformData)> vs_bytes{};
+        Pica::Shader::Generator::FSUniformData fs_data{};
+
+        /// Recording thread: waits for the pipeline and encodes the draw.
+        void Encode(CommandContext& ctx) const;
+    };
+
+    /// Copies the encoder state of the draw (uniforms, vertex buffers, fragment resources).
+    void FillDrawState(DrawCommand& command, bool accelerate);
 
     // ---- Feature hooks (fill in, keep small) ----
 

@@ -2,6 +2,10 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 #include <fmt/format.h>
 
 #include "common/alignment.h"
@@ -12,6 +16,7 @@
 #include "video_core/renderer_metal/mtl_pipeline_cache.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
+#include "video_core/shader/generator/metal_experiment.h"
 #include "video_core/shader/generator/pica_fs_config.h"
 
 namespace Metal {
@@ -141,15 +146,18 @@ std::string NSErrorText(NS::Error* error) {
     return desc ? std::string{desc->utf8String()} : std::string{"unknown error"};
 }
 
-std::unique_ptr<Shader> MakeShader(u64 id, ShaderCompileResult&& result, std::string_view what) {
-    auto shader = std::make_unique<Shader>();
-    shader->id = id;
-    shader->function = std::move(result.function);
-    if (!shader->function) {
-        shader->error = std::move(result.error);
-        LOG_ERROR(Render, "Failed to compile {} {:016X}: {}", what, id, shader->error);
+/// Reads AZAHAR_MTL_TEST_COMPILE_DELAY_MS (milliseconds added to every shader compilation).
+u32 ReadCompileDelay() {
+    const char* value = std::getenv("AZAHAR_MTL_TEST_COMPILE_DELAY_MS");
+    if (!value || value[0] == '\0') {
+        return 0;
     }
-    return shader;
+    return static_cast<u32>(std::strtoul(value, nullptr, 10));
+}
+
+/// Threads per worker pool, as in the Vulkan backend.
+std::size_t NumWorkerThreads() {
+    return std::max(std::thread::hardware_concurrency(), 2U) / 2;
 }
 
 } // Anonymous namespace
@@ -175,17 +183,48 @@ MTL::Winding MakeWinding(Pica::RasterizerRegs::CullMode mode) {
 }
 
 PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_} {
+    : instance{instance_}, scheduler{scheduler_}, compile_delay_ms{ReadCompileDelay()},
+      async_compile{!Pica::Shader::Generator::MetalExperiment("AZAHAR_MTL_EXP_SYNC_RECORD")} {
     if (!instance.IsValid()) {
         return;
     }
     profile = MakeShaderProfile(instance);
-    trivial_vertex_shader = MakeShader(TrivialVertexShaderId,
-                                       CompileTrivialVertexShader(instance, true),
-                                       "trivial vertex shader");
+    if (async_compile) {
+        shader_workers =
+            std::make_unique<Common::ThreadWorker>(NumWorkerThreads(), "MetalShaderWorker");
+        pipeline_workers =
+            std::make_unique<Common::ThreadWorker>(NumWorkerThreads(), "MetalPipelineWorker");
+    }
+    trivial_vertex_shader = std::make_unique<Shader>();
+    trivial_vertex_shader->id = TrivialVertexShaderId;
+    QueueShader(trivial_vertex_shader.get(), "trivial vertex shader",
+                [this] { return CompileTrivialVertexShader(instance, true); });
 }
 
 PipelineCache::~PipelineCache() {
+    // Queued jobs skip their work from now on. Pipeline jobs wait for their shaders, which the
+    // shader workers complete (or skip) meanwhile, so the pipeline workers are joined first.
+    shutting_down = true;
+    pipeline_workers.reset();
+    shader_workers.reset();
+    // Objects whose job was dropped with the queues: release any waiter (there should be none,
+    // the rasterizer drains the scheduler before the cache is destroyed).
+    const auto release = [](AsyncHandle* object) {
+        if (object && !object->IsDone()) {
+            object->MarkDone();
+        }
+    };
+    release(trivial_vertex_shader.get());
+    for (auto& [id, shader] : programmable_vertex_cache) {
+        release(shader.get());
+    }
+    for (auto& [id, shader] : fragment_shaders) {
+        release(shader.get());
+    }
+    for (auto& [key, pipeline] : render_pipelines) {
+        release(pipeline.get());
+    }
+
     AutoreleasePool pool;
     render_pipelines.clear();
     depth_stencil_states.clear();
@@ -193,6 +232,41 @@ PipelineCache::~PipelineCache() {
     programmable_vertex_map.clear();
     programmable_vertex_cache.clear();
     trivial_vertex_shader.reset();
+}
+
+void PipelineCache::CompileDelay() const {
+    if (compile_delay_ms != 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{compile_delay_ms});
+    }
+}
+
+void PipelineCache::CompleteShader(Shader& shader, ShaderCompileResult&& result,
+                                   std::string_view what) const {
+    shader.function = std::move(result.function);
+    if (!shader.function) {
+        shader.error = std::move(result.error);
+        LOG_ERROR(Render, "Failed to compile {} {:016X}: {}", what, shader.id, shader.error);
+    }
+    shader.MarkDone();
+}
+
+template <typename Func>
+void PipelineCache::QueueShader(Shader* shader, std::string_view what, Func&& compile) {
+    auto job = [this, shader, what, compile = std::forward<Func>(compile)]() mutable {
+        if (shutting_down.load(std::memory_order_relaxed)) {
+            shader->error = "Pipeline cache destroyed before compilation";
+            shader->MarkDone();
+            return;
+        }
+        AutoreleasePool pool;
+        CompileDelay();
+        CompleteShader(*shader, compile(), what);
+    };
+    if (shader_workers) {
+        shader_workers->QueueWork(std::move(job));
+    } else {
+        job();
+    }
 }
 
 ExtraVSConfig PipelineCache::CalcExtraConfig(const PicaVSConfig& config) const {
@@ -246,12 +320,13 @@ const Shader* PipelineCache::GetProgrammableVertexShader(const Pica::RegsInterna
         std::scoped_lock lock{shader_mutex};
         if (const auto it = programmable_vertex_map.find(config_hash);
             it != programmable_vertex_map.end()) {
-            return it->second && it->second->function ? it->second : nullptr;
+            return it->second && !it->second->Failed() ? it->second : nullptr;
         }
     }
 
+    // Decompiled here: whether it succeeds decides between the hardware and software paths.
     const ExtraVSConfig extra = CalcExtraConfig(config);
-    const std::string source = GenerateVertexShaderSource(setup, config, extra);
+    std::string source = GenerateVertexShaderSource(setup, config, extra);
     if (source.empty()) {
         LOG_ERROR(Render, "Failed to decompile vertex shader {:016X}", config_hash);
         std::scoped_lock lock{shader_mutex};
@@ -261,30 +336,29 @@ const Shader* PipelineCache::GetProgrammableVertexShader(const Pica::RegsInterna
     const u64 program_hash = Common::ComputeHash64(source.data(), source.size());
 
     Shader* shader = nullptr;
+    bool is_new = false;
     {
         std::scoped_lock lock{shader_mutex};
-        if (const auto it = programmable_vertex_cache.find(program_hash);
-            it != programmable_vertex_cache.end()) {
-            shader = it->second.get();
+        auto [it, inserted] = programmable_vertex_cache.try_emplace(program_hash);
+        if (inserted) {
+            it->second = std::make_unique<Shader>();
+            it->second->id = program_hash;
         }
+        shader = it->second.get();
+        is_new = inserted;
+        programmable_vertex_map.emplace(config_hash, shader);
     }
-    if (!shader) {
-        auto compiled = MakeShader(program_hash, CompileVertexShaderSource(instance, source),
-                                   "vertex shader");
-        std::scoped_lock lock{shader_mutex};
-        // Another thread may have compiled the same program meanwhile: keep the first.
-        shader = programmable_vertex_cache.try_emplace(program_hash, std::move(compiled))
-                     .first->second.get();
+    if (is_new) {
+        QueueShader(shader, "vertex shader", [this, source = std::move(source)] {
+            return CompileVertexShaderSource(instance, source);
+        });
     }
-
-    std::scoped_lock lock{shader_mutex};
-    programmable_vertex_map.emplace(config_hash, shader);
-    return shader->function ? shader : nullptr;
+    return shader->Failed() ? nullptr : shader;
 }
 
 const Shader* PipelineCache::GetTrivialVertexShader() const noexcept {
-    return trivial_vertex_shader && trivial_vertex_shader->function ? trivial_vertex_shader.get()
-                                                                    : nullptr;
+    return trivial_vertex_shader && !trivial_vertex_shader->Failed() ? trivial_vertex_shader.get()
+                                                                      : nullptr;
 }
 
 const Shader* PipelineCache::GetFragmentShader(const Pica::RegsInternal& regs,
@@ -295,35 +369,54 @@ const Shader* PipelineCache::GetFragmentShader(const Pica::RegsInternal& regs,
 const Shader* PipelineCache::GetFragmentShader(const Pica::Shader::FSConfig& config,
                                                const Pica::Shader::UserConfig& user) {
     const u64 id = Common::HashCombine(config.Hash(), static_cast<u64>(user.raw));
+    Shader* shader = nullptr;
     {
         std::scoped_lock lock{shader_mutex};
-        if (const auto it = fragment_shaders.find(id); it != fragment_shaders.end()) {
-            return it->second->function ? it->second.get() : nullptr;
+        auto [it, inserted] = fragment_shaders.try_emplace(id);
+        if (!inserted) {
+            return it->second->Failed() ? nullptr : it->second.get();
         }
+        it->second = std::make_unique<Shader>();
+        it->second->id = id;
+        shader = it->second.get();
     }
-
-    auto compiled = MakeShader(id, CompileFragmentShader(instance, profile, config, user),
-                               "fragment shader");
-    std::scoped_lock lock{shader_mutex};
-    const Shader* shader =
-        fragment_shaders.try_emplace(id, std::move(compiled)).first->second.get();
-    return shader->function ? shader : nullptr;
+    // The MSL is generated in the job, like the Vulkan shader workers generate GLSL. The profile
+    // is copied: SetAccurateMul may change it meanwhile.
+    QueueShader(shader, "fragment shader", [this, config, user, job_profile = profile] {
+        return CompileFragmentShader(instance, job_profile, config, user);
+    });
+    return shader->Failed() ? nullptr : shader;
 }
 
-MTL::RenderPipelineState* PipelineCache::GetRenderPipeline(const Shader& vs, const Shader& fs,
-                                                           const PipelineInfo& info) {
+const Pipeline* PipelineCache::GetRenderPipeline(const Shader& vs, const Shader& fs,
+                                                 const PipelineInfo& info) {
     const u64 key = Common::HashCombine(Common::HashCombine(vs.id, fs.id), info.Hash());
+    Pipeline* pipeline = nullptr;
     {
         std::scoped_lock lock{pipeline_mutex};
-        if (const auto it = render_pipelines.find(key); it != render_pipelines.end()) {
-            return it->second.get();
+        auto [it, inserted] = render_pipelines.try_emplace(key);
+        if (!inserted) {
+            // Failures are cached so they are not rebuilt (and re-logged) every draw.
+            return it->second->Failed() ? nullptr : it->second.get();
         }
+        it->second = std::make_unique<Pipeline>();
+        pipeline = it->second.get();
     }
-
-    Ref<MTL::RenderPipelineState> pipeline = BuildRenderPipeline(vs, fs, info.state);
-    std::scoped_lock lock{pipeline_mutex};
-    // Failures are cached as null so they are not rebuilt (and re-logged) every draw.
-    return render_pipelines.try_emplace(key, std::move(pipeline)).first->second.get();
+    auto job = [this, pipeline, vs = &vs, fs = &fs, state = info.state] {
+        vs->Wait();
+        fs->Wait();
+        if (!shutting_down.load(std::memory_order_relaxed)) {
+            AutoreleasePool pool;
+            pipeline->state = BuildRenderPipeline(*vs, *fs, state);
+        }
+        pipeline->MarkDone();
+    };
+    if (pipeline_workers) {
+        pipeline_workers->QueueWork(std::move(job));
+    } else {
+        job();
+    }
+    return pipeline->Failed() ? nullptr : pipeline;
 }
 
 MTL::DepthStencilState* PipelineCache::GetDepthStencilState(DepthStencilState state) {
