@@ -20,6 +20,11 @@ namespace Pica::Shader::Generator {
 ///   AZAHAR_MTL_EXP_INT_MERGE       the previous int32 implementation of the exact TEV combiners
 ///                                  and output merger (default: the same math with exact fp32)
 ///   AZAHAR_MTL_EXP_MAX_CONCURRENT  MTLDevice.shouldMaximizeConcurrentCompilation
+///   AZAHAR_MTL_EXP_GLSLANG         every shader takes the previous path: the generators write
+///                                  GLSL, translated with glslang (SPIR-V) and SPIRV-Cross (MSL)
+///                                  (by default they write MSL directly, see msl_prelude.h; only
+///                                  shadow rendering fragment shaders use glslang). Same images,
+///                                  for A/B comparisons of the shader creation time
 inline bool MetalExperiment(const char* name) {
     const char* value = std::getenv(name);
     return value && value[0] == '1';

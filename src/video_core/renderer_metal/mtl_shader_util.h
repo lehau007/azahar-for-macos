@@ -33,14 +33,15 @@ class Instance;
 /**
  * Shader pipeline overview
  * ------------------------
- * The Metal backend reuses the Vulkan shader generators unchanged:
- *   - Fragment: SPIR-V from the sirit generator (spv_fs_shader_gen), or GLSL (Vulkan dialect,
- *     glsl_fs_shader_gen with Profile::is_vulkan = 1) compiled to SPIR-V with glslang when
- *     FSConfig::UsesSpirvIncompatibleConfig() (shadow cube, shadow rendering, min/max blend).
- *   - Vertex: GLSL from glsl_shader_gen (Vulkan dialect) compiled with glslang.
- *   - SPIR-V is translated to MSL 3.0 (macOS 13+) with SPIRV-Cross, then compiled at runtime
- *     with MTLDevice::newLibrary (invariance preserved; fast math for fragment shaders only, see
- *     MslMath).
+ * The GLSL generators (glsl_fs_shader_gen, glsl_shader_gen and its PICA decompiler, with the
+ * Metal profile: Profile::is_metal = 1, Vulkan dialect) write MSL 3.0 (macOS 13+) directly, see
+ * Pica::Shader::Generator::MSL::Prelude(). It is compiled at runtime with MTLDevice::newLibrary
+ * (invariance preserved; fast math for fragment shaders only, see MslMath).
+ * Exceptions, which take the GLSL -> glslang (SPIR-V) -> SPIRV-Cross (MSL) path:
+ *   - shadow rendering fragment shaders (image atomics or raster order groups on shadow_buffer);
+ *   - every shader with AZAHAR_MTL_EXP_GLSLANG=1 (A/B comparisons, see UseGlslang()).
+ * The direct MSL uses the same interface, resource indices and uniform layouts as the SPIRV-Cross
+ * translation of the GLSL shader, so shaders of both paths link and see the same data.
  * The entry point of every generated function is "main0".
  *
  * Resource binding mapping (Vulkan descriptor set/binding -> Metal argument table index)
@@ -139,6 +140,10 @@ struct ShaderCompileResult {
     }
 };
 
+/// False by default: the generators write MSL. AZAHAR_MTL_EXP_GLSLANG=1 makes every shader take the
+/// previous GLSL -> SPIR-V -> MSL path (see metal_experiment.h).
+[[nodiscard]] bool UseGlslang();
+
 /// Shader generator profile describing what the Metal backend supports:
 /// no geometry shaders, no logic op (emulated in the fragment shader; ops other than
 /// Clear/Set/Copy/NoOp need programmable blending, to be added), no min/max blend factors,
@@ -171,7 +176,8 @@ struct ShaderCompileResult {
                                              std::string_view entry_point = "main0",
                                              MslMath math = MslMath::Precise);
 
-/// Generates, translates and compiles the fragment shader for a PICA fragment configuration.
+/// Generates and compiles the fragment shader for a PICA fragment configuration (MSL, or GLSL
+/// translated with glslang and SPIRV-Cross, see the overview above).
 [[nodiscard]] ShaderCompileResult CompileFragmentShader(const Instance& instance,
                                                         const Pica::Shader::FSConfig& config,
                                                         const Pica::Shader::UserConfig& user);
@@ -182,7 +188,17 @@ struct ShaderCompileResult {
                                                         const Pica::Shader::FSConfig& config,
                                                         const Pica::Shader::UserConfig& user);
 
-/// Generates, translates and compiles the programmable vertex shader for a PICA shader setup.
+/// Source of the programmable vertex shader for a PICA shader setup: MSL, or GLSL with
+/// AZAHAR_MTL_EXP_GLSLANG=1. Empty on failure (decompilation failed, geometry shader requested).
+[[nodiscard]] std::string GenerateVertexShaderSource(
+    const Pica::ShaderSetup& setup, const Pica::Shader::Generator::PicaVSConfig& config,
+    const Pica::Shader::Generator::ExtraVSConfig& extra);
+
+/// Compiles a GenerateVertexShaderSource result.
+[[nodiscard]] ShaderCompileResult CompileVertexShaderSource(const Instance& instance,
+                                                            std::string_view source);
+
+/// Generates and compiles the programmable vertex shader for a PICA shader setup.
 /// `extra.use_geometry_shader` must be 0 and `extra.separable_shader` 1 (locations are needed to
 /// match the fragment inputs).
 [[nodiscard]] ShaderCompileResult CompileVertexShader(

@@ -13,7 +13,6 @@
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/pica_fs_config.h"
-#include "video_core/shader/generator/spv_fs_shader_gen.h"
 
 namespace Metal {
 
@@ -155,56 +154,6 @@ std::unique_ptr<Shader> MakeShader(u64 id, ShaderCompileResult&& result, std::st
 
 } // Anonymous namespace
 
-// Declared in mtl_shader_util.h. Defined in this translation unit because sirit's SPIR-V headers
-// (spirv.hpp11) cannot coexist with the SPIRV-Cross ones used by mtl_shader_util.cpp.
-ShaderCompileResult CompileFragmentShader(const Instance& instance,
-                                          const Pica::Shader::FSConfig& config,
-                                          const Pica::Shader::UserConfig& user) {
-    return CompileFragmentShader(instance, MakeShaderProfile(instance), config, user);
-}
-
-ShaderCompileResult CompileFragmentShader(const Instance& instance,
-                                          const Pica::Shader::Profile& profile,
-                                          const Pica::Shader::FSConfig& config,
-                                          const Pica::Shader::UserConfig& user) {
-    namespace Generator = Pica::Shader::Generator;
-    // Same selection as the Vulkan backend (vk_shader_disk_cache.cpp), plus two cases the sirit
-    // generator gets wrong, which take the GLSL path instead:
-    //  - custom normal maps: GenerateFragmentShader has no UserConfig and ignores tex_normal;
-    //  - proctex *MipmapLinear filters: it emits OpFMix with a float result type and vec4
-    //    operands (invalid SPIR-V; SPIRV-Cross faithfully produces MSL that does not compile).
-    using ProcTexFilter = Pica::TexturingRegs::ProcTexFilter;
-    const bool proctex_mip_linear =
-        config.proctex.enable && (config.proctex.lut_filter == ProcTexFilter::LinearMipmapLinear ||
-                                  config.proctex.lut_filter == ProcTexFilter::NearestMipmapLinear);
-    //  - every shader that writes a color/depth attachment: the Metal output merger emulation
-    //    (blending and logic ops through framebuffer fetch, exact truncation to the color and
-    //    depth formats) exists only in the GLSL generator (FragmentModule::WriteMetalOutputMerger,
-    //    WriteMetalDepthOutput). Only shadow rendering shaders can take the sirit path.
-    const bool metal_output_merger = !config.framebuffer.shadow_rendering;
-    const bool use_spirv = profile.vk_use_spirv_generator &&
-                           !config.UsesSpirvIncompatibleConfig() && !user.use_custom_normal &&
-                           !proctex_mip_linear && !metal_output_merger;
-    if (use_spirv) {
-        const std::vector<u32> spirv = Generator::SPIRV::GenerateFragmentShader(config, profile);
-        if (config.framebuffer.depthmap_enable ==
-            Pica::RasterizerRegs::DepthBuffering::WBuffering) {
-            // The W-buffer division of the sirit generator would be approximate with fast math
-            // (the GLSL generator uses GLSL::MetalPreciseDivide), and the shadow map depth must
-            // be the same in every shader.
-            std::string error;
-            const std::string msl = SpirvToMsl(spirv, ShaderStage::Fragment, &error);
-            if (msl.empty()) {
-                return {.function = {}, .msl = {}, .error = std::move(error)};
-            }
-            return CompileMsl(instance, msl, "main0", MslMath::Precise);
-        }
-        return CompileSpirv(instance, spirv, ShaderStage::Fragment);
-    }
-    return CompileGlsl(instance, Generator::GLSL::GenerateFragmentShader(config, user, profile),
-                       ShaderStage::Fragment);
-}
-
 MTL::CullMode MakeCullMode(Pica::RasterizerRegs::CullMode mode, bool flip_viewport) {
     switch (mode) {
     case Pica::RasterizerRegs::CullMode::KeepClockWise:
@@ -302,15 +251,14 @@ const Shader* PipelineCache::GetProgrammableVertexShader(const Pica::RegsInterna
     }
 
     const ExtraVSConfig extra = CalcExtraConfig(config);
-    const std::string glsl =
-        Pica::Shader::Generator::GLSL::GenerateVertexShader(setup, config, extra);
-    if (glsl.empty()) {
+    const std::string source = GenerateVertexShaderSource(setup, config, extra);
+    if (source.empty()) {
         LOG_ERROR(Render, "Failed to decompile vertex shader {:016X}", config_hash);
         std::scoped_lock lock{shader_mutex};
         programmable_vertex_map.emplace(config_hash, nullptr);
         return nullptr;
     }
-    const u64 program_hash = Common::ComputeHash64(glsl.data(), glsl.size());
+    const u64 program_hash = Common::ComputeHash64(source.data(), source.size());
 
     Shader* shader = nullptr;
     {
@@ -321,7 +269,7 @@ const Shader* PipelineCache::GetProgrammableVertexShader(const Pica::RegsInterna
         }
     }
     if (!shader) {
-        auto compiled = MakeShader(program_hash, CompileGlsl(instance, glsl, ShaderStage::Vertex),
+        auto compiled = MakeShader(program_hash, CompileVertexShaderSource(instance, source),
                                    "vertex shader");
         std::scoped_lock lock{shader_mutex};
         // Another thread may have compiled the same program meanwhile: keep the first.

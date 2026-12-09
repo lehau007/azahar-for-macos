@@ -497,9 +497,64 @@ ShaderCompileResult CompileGlsl(const Instance& instance, std::string_view glsl,
     return CompileMsl(instance, msl, "main0", math);
 }
 
-// CompileFragmentShader is defined in mtl_pipeline_cache.cpp: sirit (spv_fs_shader_gen.h) uses
-// SPIRV-Headers' spirv.hpp11 while SPIRV-Cross ships its own spirv.hpp; both declare namespace
-// `spv` behind the same include guard, so they cannot be used in one translation unit.
+bool UseGlslang() {
+    static const bool glslang = Pica::Shader::Generator::MetalExperiment("AZAHAR_MTL_EXP_GLSLANG");
+    return glslang;
+}
+
+namespace {
+
+/// Compiles MSL written by the generators (entry point main0) with the math mode of the stage.
+ShaderCompileResult CompileGeneratedMsl(const Instance& instance, std::string_view msl,
+                                        ShaderStage stage) {
+    if (msl.empty()) {
+        return {.function = {}, .msl = {}, .error = "Shader generator returned no code"};
+    }
+    return CompileMsl(instance, msl, "main0", StageMath(stage));
+}
+
+} // Anonymous namespace
+
+ShaderCompileResult CompileFragmentShader(const Instance& instance,
+                                          const Pica::Shader::FSConfig& config,
+                                          const Pica::Shader::UserConfig& user) {
+    return CompileFragmentShader(instance, MakeShaderProfile(instance), config, user);
+}
+
+ShaderCompileResult CompileFragmentShader(const Instance& instance,
+                                          const Pica::Shader::Profile& profile,
+                                          const Pica::Shader::FSConfig& config,
+                                          const Pica::Shader::UserConfig& user) {
+    namespace GLSL = Pica::Shader::Generator::GLSL;
+    // Every shader goes through the GLSL generator (FragmentModule): the Metal output merger
+    // emulation (blending and logic ops through framebuffer fetch, exact truncation to the color
+    // and depth formats) and the custom normal maps exist only there, so the sirit SPIR-V
+    // generator is not used. Shadow rendering shaders (image atomics / raster order groups on
+    // shadow_buffer) keep the GLSL -> SPIR-V -> MSL path; their interface with the vertex shader
+    // is the same in both.
+    if (!UseGlslang() && !config.framebuffer.shadow_rendering) {
+        return CompileGeneratedMsl(instance, GLSL::GenerateFragmentShaderMSL(config, user, profile),
+                                   ShaderStage::Fragment);
+    }
+    return CompileGlsl(instance, GLSL::GenerateFragmentShader(config, user, profile),
+                       ShaderStage::Fragment);
+}
+
+std::string GenerateVertexShaderSource(const Pica::ShaderSetup& setup,
+                                       const Pica::Shader::Generator::PicaVSConfig& config,
+                                       const Pica::Shader::Generator::ExtraVSConfig& extra) {
+    namespace GLSL = Pica::Shader::Generator::GLSL;
+    if (extra.use_geometry_shader) {
+        return {};
+    }
+    return UseGlslang() ? GLSL::GenerateVertexShader(setup, config, extra)
+                        : GLSL::GenerateVertexShaderMSL(setup, config, extra);
+}
+
+ShaderCompileResult CompileVertexShaderSource(const Instance& instance, std::string_view source) {
+    return UseGlslang() ? CompileGlsl(instance, source, ShaderStage::Vertex)
+                        : CompileGeneratedMsl(instance, source, ShaderStage::Vertex);
+}
 
 ShaderCompileResult CompileVertexShader(const Instance& instance, const Pica::ShaderSetup& setup,
                                         const Pica::Shader::Generator::PicaVSConfig& config,
@@ -507,16 +562,21 @@ ShaderCompileResult CompileVertexShader(const Instance& instance, const Pica::Sh
     if (extra.use_geometry_shader) {
         return {.function = {}, .msl = {}, .error = "Metal has no geometry shaders"};
     }
-    return CompileGlsl(instance,
-                       Pica::Shader::Generator::GLSL::GenerateVertexShader(setup, config, extra),
-                       ShaderStage::Vertex);
+    return CompileVertexShaderSource(instance, GenerateVertexShaderSource(setup, config, extra));
 }
 
 ShaderCompileResult CompileTrivialVertexShader(const Instance& instance, bool use_clip_planes) {
-    return CompileGlsl(instance,
-                       Pica::Shader::Generator::GLSL::GenerateTrivialVertexShader(
-                           use_clip_planes, true, /*snap_vertices=*/true),
-                       ShaderStage::Vertex);
+    namespace GLSL = Pica::Shader::Generator::GLSL;
+    if (UseGlslang()) {
+        return CompileGlsl(instance,
+                           GLSL::GenerateTrivialVertexShader(use_clip_planes, true,
+                                                             /*snap_vertices=*/true),
+                           ShaderStage::Vertex);
+    }
+    return CompileGeneratedMsl(instance,
+                               GLSL::GenerateTrivialVertexShaderMSL(use_clip_planes,
+                                                                    /*snap_vertices=*/true),
+                               ShaderStage::Vertex);
 }
 
 } // namespace Metal

@@ -6,6 +6,8 @@
 #
 # MODE=bench (default) measures, MODE=shots saves the LCDs every 300 frames for comparison.
 # SCALE (default 4), REPS (default 3) and CONFIGS (default "intmerge precise new vulkan").
+# Config "glslang" is "new" with AZAHAR_MTL_EXP_GLSLANG=1 (shaders through glslang and
+# SPIRV-Cross instead of the MSL written by the generators): its images must be identical.
 set -eu
 : "${METAL_GAME_ROM:?}"
 build=$(cd "$(dirname "$0")/../../build" && pwd)
@@ -15,9 +17,9 @@ scale=${SCALE:-4}
 reps=${REPS:-3}
 mkdir -p "$out"; out=$(cd "$out" && pwd); cd "$build"
 run() { # config name
-    api=metal; im=0; pm=0
+    api=metal; im=0; pm=0; gl=0
     case $1 in
-        intmerge) im=1; pm=1 ;; precise) pm=1 ;; new) ;; vulkan) api=vulkan ;;
+        intmerge) im=1; pm=1 ;; precise) pm=1 ;; new) ;; glslang) gl=1 ;; vulkan) api=vulkan ;;
     esac
     echo "== $2"
     rm -rf "$out/user_$2"; mkdir -p "$out/user_$2"
@@ -27,7 +29,7 @@ run() { # config name
         extra="METAL_GAME_FRAMES=5400 METAL_GAME_SHOT_EVERY=300"
     fi
     env DYLD_LIBRARY_PATH="$build/externals/MoltenVK/MoltenVK/dynamic/dylib/macOS" \
-        AZAHAR_MTL_EXP_INT_MERGE=$im AZAHAR_MTL_EXP_PRECISE_MATH=$pm \
+        AZAHAR_MTL_EXP_INT_MERGE=$im AZAHAR_MTL_EXP_PRECISE_MATH=$pm AZAHAR_MTL_EXP_GLSLANG=$gl \
         METAL_GAME_USER="$out/user_$2" METAL_GAME_OUT="$out/$2" METAL_GAME_API=$api \
         METAL_GAME_SCALE="$scale" METAL_GAME_PRESENT=800x960 METAL_GAME_WINDOW=1 $extra \
         perl -e 'alarm 900; exec @ARGV' ./bin/Release/tests "Run a game headless" |
