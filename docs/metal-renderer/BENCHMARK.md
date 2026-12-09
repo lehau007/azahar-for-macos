@@ -352,6 +352,55 @@ changed between runs; the last pair ran back to back on a quiet machine:
 glslang and SPIRV-Cross add about 400 ms more to the old path.
 Warm 4x after the change: 525.5 fps, p99.9 13.3 ms, max 37.3 ms, 66 shaders in 4.0 ms.
 
+## Compile workers and deferred encoding (2026-12-09)
+
+### Change
+
+Same model as the Vulkan backend:
+- Shaders and pipelines are futures. `newLibrary` and `newRenderPipelineState` run on two worker
+  pools (`max(hardware_concurrency, 2) / 2` threads each, 5 + 5 on the M1 Pro).
+- The emulation thread records closures; a recording thread encodes them, waits for unfinished
+  pipelines, signals the timeline and commits.
+- `AZAHAR_MTL_EXP_SYNC_RECORD=1` runs closures on the calling thread and compiles synchronously.
+
+`[t9]`: 8 draws with 8 new fragment shaders and an 80 ms delay per compilation take 0.7 ms on the
+emulation thread and 190 ms with `Finish()` (serial: 787 ms with `AZAHAR_MTL_EXP_SYNC_RECORD=1`).
+
+### Exactness
+
+`ab_exact.sh MODE=shots CONFIGS=new`: the 35 screenshots at 1x and at 4x, and at 1x with
+`AZAHAR_MTL_TEST_COMPILE_DELAY_MS=30`, are byte-identical to those of the previous commit.
+
+### 4x, warm cache (2 runs each)
+
+`ab_exact.sh MODE=bench SCALE=4 REPS=2`, machine load about 2.
+
+| | Metal | Metal, sync record | Vulkan |
+|---|---:|---:|---:|
+| fps | 521.3 / 521.0 | 518.0 / 521.6 | 502.7 / 507.6 |
+| p99.9 ms | 14.3 / 13.2 | 13.6 / 13.5 | 19.3 / 19.2 |
+| max ms | 36.4 / 36.5 | 37.6 / 37.3 | 38.6 / 39.0 |
+| gpu emulation ms | 0.172 / 0.171 | 0.253 / 0.242 | 0.140 / 0.139 |
+| swap ms | 1.309 / 1.311 | 1.216 / 1.239 | 0.325 / 0.322 |
+| process CPU ms | 1.433 / 1.436 | 1.549 / 1.428 | 1.846 / 1.854 |
+
+Encoding leaves the emulation thread (gpu emulation -30%), but at 4x the frame is bound by the
+GPU (busy about 1.48 ms per frame): the time moves into the wait in swap and fps do not change.
+
+### Cold cache, 1x (`cold_cache.sh`, REPS=2)
+
+| | fps | p99.9 ms | max ms | frames > 100 ms |
+|---|---:|---:|---:|---:|
+| Metal, cold | 407.0 / 404.1 | 156.1 / 155.6 | 531.1 / 527.2 | 11 / 11 |
+| Metal + `MAX_CONCURRENT`, cold | 450.8 / 455.7 | 140.1 / 143.0 | 238.7 / 241.6 | 8 / 8 |
+| Vulkan, cold | 295.2 / 294.4 | 461.4 / 461.2 | 950.1 / 941.3 | 24 / 24 |
+| Metal, warm | 551.7 / 551.6 | 19.9 / 19.9 | 50.7 / 50.5 | 0 / 0 |
+| Vulkan, warm | 545.4 / 540.7 | 25.7 / 24.1 | 50.5 / 48.2 | 0 / 0 |
+
+Before: Metal cold 300-340 fps, worst frame 1.15-1.2 s. The compile totals of the tool now add
+up the time of all workers (6.6-6.8 s `newLibrary`, 8.1 s pipelines cold), not wall time.
+`shouldMaximizeConcurrentCompilation` now halves the worst frame; it is still off by default.
+
 ## Open questions
 
 - Fixed-function blending when it is already exact. It may not be worth it: Apple GPUs blend in

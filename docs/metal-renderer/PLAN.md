@@ -227,5 +227,7 @@ Phase 4 (in progress):
   - Worst frame 38 ms against 41-43 ms for Vulkan.
   - Shadow rendering fragment shaders still use glslang.
   - A/B with `AZAHAR_MTL_EXP_GLSLANG=1`.
-- Next: asynchronous shader compilation for the cold cache (step 4), then deferred encoding
-  (step 5).
+- Done (2026-12-09): compile workers (step 4) and deferred encoding on a recording thread
+  (step 5), `[t9]`. Cold cache 1x: 404-407 fps, worst frame 527-531 ms, against 294-295 fps and
+  941-950 ms for Vulkan. Warm 4x unchanged (GPU bound), images identical. A/B with
+  `AZAHAR_MTL_EXP_SYNC_RECORD=1` (`BENCHMARK.md`).
