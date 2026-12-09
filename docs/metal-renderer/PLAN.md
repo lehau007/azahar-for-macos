@@ -245,6 +245,13 @@ Source: `REVIEW-2026-12-09.md`, an Antigravity/Gemini review of `1cffd94d4..meta
 reproduced every claimed test, image and benchmark result. Items 1 and 2 were confirmed by
 reading the code. Write the tests first, as usual.
 
+Status (2026-12-09, second session):
+- Done: 1 (`[t7shutdown]`), 2 (`[t10]`, both cases failed before the fix), 4, 10.
+- 3: test written (`Blending reads the destination alpha of 16-bit formats`, `[t5core]`). It only
+  exercises the fallback once `AZAHAR_MTL_TEST_NO_PACKED16=1` makes `TextureRuntime` use the
+  RGBA8 fallback; that knob and the fix are still to do.
+- 5-9 and 11: open.
+
 1. MAJOR: `PresentWindow::~PresentWindow` can hang (`mtl_present.cpp:91-96`).
    - Cause: `request_stop()` then `join()`. The stop callback of `Common::CondvarWait`
      notifies without `queue_mutex`, so the wakeup can be lost.
