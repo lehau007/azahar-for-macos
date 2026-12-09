@@ -346,7 +346,8 @@ TEST_CASE("Seeded random fragment configurations compile", "[metal][t4]") {
     CHECK(spirv_incompatible < count);
 }
 
-TEST_CASE("Programmable vertex shader compiles", "[metal][t4]") {
+// Also checked by [t4msl]: the vertex generator writes MSL directly (see the test below).
+TEST_CASE("Programmable vertex shader compiles", "[metal][t4][t4msl]") {
     REQUIRE_METAL_DEVICE();
     Metal::AutoreleasePool pool;
     Metal::Instance instance;
@@ -398,8 +399,74 @@ TEST_CASE("Programmable vertex shader compiles", "[metal][t4]") {
     extra.separable_shader = 1;
     extra.load_flags.fill(Pica::Shader::Generator::AttribLoadFlags::Float);
 
+    const u64 front_end_before = Metal::GetCompileStepTotals(Metal::CompileStep::Glslang).count +
+                                 Metal::GetCompileStepTotals(Metal::CompileStep::SpirvCross).count;
     const auto result = Metal::CompileVertexShader(instance, setup, config, extra);
     INFO(result.error << "\n" << Excerpt(result.msl));
     REQUIRE(static_cast<bool>(result));
     CHECK(result.function->functionType() == MTL::FunctionTypeVertex);
+    CHECK(Metal::GetCompileStepTotals(Metal::CompileStep::Glslang).count +
+              Metal::GetCompileStepTotals(Metal::CompileStep::SpirvCross).count ==
+          front_end_before);
+}
+
+namespace {
+
+/// Number of glslang and SPIRV-Cross runs so far in the process.
+u64 FrontEndRuns() {
+    return Metal::GetCompileStepTotals(Metal::CompileStep::Glslang).count +
+           Metal::GetCompileStepTotals(Metal::CompileStep::SpirvCross).count;
+}
+
+} // Anonymous namespace
+
+// Shader creation stalls the emulation thread: the fragment and vertex generators must write MSL
+// for newLibrary directly, without the GLSL -> SPIR-V -> MSL round trip (about 5 ms of front end
+// work per shader). Only shadow rendering fragment shaders may still take the sirit SPIR-V path.
+TEST_CASE("Fragment and vertex shaders are generated as MSL", "[metal][t4][t4msl]") {
+    REQUIRE_METAL_DEVICE();
+    Metal::Instance instance;
+    REQUIRE(instance.IsValid());
+
+    SECTION("trivial vertex shader") {
+        Metal::AutoreleasePool pool;
+        for (const bool clip_planes : {false, true}) {
+            const u64 before = FrontEndRuns();
+            const auto result = Metal::CompileTrivialVertexShader(instance, clip_planes);
+            INFO(result.error << "\n" << Excerpt(result.msl));
+            REQUIRE(static_cast<bool>(result));
+            CHECK(FrontEndRuns() == before);
+        }
+    }
+
+    SECTION("random fragment configurations") {
+        constexpr u32 count = 200;
+        Rng rng{0x5EED5};
+        u32 checked = 0;
+        u32 front_end = 0;
+        std::string first;
+        for (u32 i = 0; i < count; ++i) {
+            Metal::AutoreleasePool pool;
+            const Pica::RegsInternal regs = RandomFragmentRegs(rng);
+            const Pica::Shader::FSConfig config{regs};
+            if (config.framebuffer.shadow_rendering) {
+                continue;
+            }
+            Pica::Shader::UserConfig user{};
+            user.use_custom_normal.Assign(i % 7 == 0);
+            const u64 before = FrontEndRuns();
+            const auto result = Metal::CompileFragmentShader(instance, config, user);
+            INFO("config #" << i << "\n" << result.error << "\n" << Excerpt(result.msl));
+            REQUIRE(static_cast<bool>(result));
+            ++checked;
+            if (FrontEndRuns() != before) {
+                if (front_end++ == 0) {
+                    first = fmt::format("config #{}", i);
+                }
+            }
+        }
+        INFO(front_end << " of " << checked << " used glslang/SPIRV-Cross, first " << first);
+        CHECK(checked > count / 2);
+        CHECK(front_end == 0);
+    }
 }
