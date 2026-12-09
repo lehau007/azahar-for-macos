@@ -12,9 +12,12 @@ namespace Pica::Shader::Generator::GLSL {
 
 using RegGetter = std::function<std::string(u32)>;
 
+/// Decompiles a PICA vertex shader program to GLSL. With `msl` set, the code is valid in the
+/// MSL dialect of the Metal generators (see msl_prelude.h): the global variables and functions
+/// become members of the shader struct.
 std::string DecompileProgram(const Pica::ProgramCode& program_code,
                              const Pica::SwizzleData& swizzle_data, u32 main_offset,
                              const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
-                             bool sanitize_mul);
+                             bool sanitize_mul, bool msl = false);
 
 } // namespace Pica::Shader::Generator::GLSL

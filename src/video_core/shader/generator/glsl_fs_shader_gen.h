@@ -19,13 +19,25 @@ constexpr std::string_view MetalPreciseDivide = "mtl_precise_divide";
 
 class FragmentModule {
 public:
-    explicit FragmentModule(const FSConfig& config, const UserConfig& user, const Profile& profile);
+    /// `msl`: Metal only, write MSL (see msl_prelude.h) instead of GLSL. Not for shadow rendering.
+    explicit FragmentModule(const FSConfig& config, const UserConfig& user, const Profile& profile,
+                            bool msl = false);
     ~FragmentModule();
 
     /// Emits GLSL source corresponding to the provided pica fragment configuration
     std::string Generate();
 
 private:
+    /// Writes main()
+    void WriteMain();
+
+    /// MSL: declares the uniform block, the shader struct with the resources, inputs and outputs
+    /// around the generated functions, and the entry point.
+    std::string WrapMsl();
+
+    /// Integer remainder `a % b` (MSL: smod, the SPIR-V OpSMod of the GLSL operator).
+    std::string IntMod(std::string_view a, std::string_view b) const;
+
     /// Undos the host perspective transformation and applies the PICA one
     void WriteDepth();
 
@@ -123,6 +135,7 @@ private:
     FSConfig config;
     const UserConfig& user;
     const Profile& profile;
+    const bool msl;
     std::string out;
     bool use_blend_fallback{};
     bool use_fragment_shader_interlock{};
@@ -143,5 +156,12 @@ private:
  */
 std::string GenerateFragmentShader(const FSConfig& config, const UserConfig& user,
                                    const Profile& profile);
+
+/**
+ * Metal: the same shader written in MSL (see msl_prelude.h), entry point main0. The profile must be
+ * a Metal one and the configuration must not be shadow rendering.
+ */
+std::string GenerateFragmentShaderMSL(const FSConfig& config, const UserConfig& user,
+                                      const Profile& profile);
 
 } // namespace Pica::Shader::Generator::GLSL

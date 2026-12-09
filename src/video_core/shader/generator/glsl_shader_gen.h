@@ -52,6 +52,19 @@ std::string GenerateVertexShader(const Pica::ShaderSetup& setup, const PicaVSCon
                                  const ExtraVSConfig& extra);
 
 /**
+ * Metal: GenerateTrivialVertexShader (separable, with or without vertex snapping) written in MSL
+ * (see msl_prelude.h). Entry point main0.
+ */
+std::string GenerateTrivialVertexShaderMSL(bool use_clip_planes, bool snap_vertices);
+
+/**
+ * Metal: GenerateVertexShader (separable, no geometry shader) written in MSL. Entry point main0.
+ * @returns String of the shader source code; empty on failure
+ */
+std::string GenerateVertexShaderMSL(const Pica::ShaderSetup& setup, const PicaVSConfig& config,
+                                    const ExtraVSConfig& extra);
+
+/**
  * Generates the GLSL fixed geometry shader program source code for non-GS PICA pipeline
  * @returns String of the shader source code
  */

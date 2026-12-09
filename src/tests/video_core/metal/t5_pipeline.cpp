@@ -7,10 +7,12 @@
 // backend must accept the draw in AccelerateDrawBatch (hardware vertex shader). Agent D.
 
 #include <cmath>
+#include <cstring>
 #include <numbers>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
+#include <nihstro/shader_bytecode.h>
 
 #include "tests/video_core/metal/harness.h"
 #include "video_core/renderer_metal/mtl_rasterizer.h"
@@ -30,9 +32,11 @@ struct PipelineDraw {
     StateTweak tweak;
 };
 
-/// Draws through PicaCore. On Metal, every draw must have been accelerated.
-Scenario PipelineScenario(const FramebufferSetup& fb, std::vector<PipelineDraw> draws) {
-    return [fb, draws = std::move(draws)](EmuEnv& env, Backend& backend) {
+/// Draws through PicaCore. On Metal, every draw must have been accelerated unless
+/// `require_accelerated` is false (programs the hardware vertex shader path does not support).
+Scenario PipelineScenario(const FramebufferSetup& fb, std::vector<PipelineDraw> draws,
+                          bool require_accelerated = true) {
+    return [fb, draws = std::move(draws), require_accelerated](EmuEnv& env, Backend& backend) {
         u64 accelerated_before = 0;
         if (backend.IsMetal()) {
             accelerated_before =
@@ -51,7 +55,7 @@ Scenario PipelineScenario(const FramebufferSetup& fb, std::vector<PipelineDraw> 
             const auto outputs = DefaultOutputMaps(d.draw.num_attributes);
             DrawVertexArrays(env, writer, d.shader, d.draw, outputs);
         }
-        if (backend.IsMetal()) {
+        if (backend.IsMetal() && require_accelerated) {
             const u64 accelerated =
                 static_cast<MetalBackend&>(backend).MetalRasterizer().GetAcceleratedDrawCount() -
                 accelerated_before;
@@ -341,4 +345,460 @@ TEST_CASE("Large vertex streams", "[metal][t5][t5pipe]") {
     }
     CheckFramebufferScenario(CurrentTestName(), fb, PipelineScenario(fb, std::move(draws)),
                              EDGES);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vertex shader instruction set: small PICA programs covering arithmetic, special functions,
+// comparisons, flow control and relative addressing, compared with the software interpreter.
+// Every quad of the grid has one input color, so its output color is constant and only the
+// precision of the vertex shader arithmetic can differ.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+using nihstro::DestRegister;
+using nihstro::Instruction;
+using nihstro::OpCode;
+using nihstro::SourceRegister;
+using nihstro::SwizzlePattern;
+
+/// Minimal PICA vertex shader assembler with raw access to every instruction format.
+class VsAsm {
+public:
+    using Op = OpCode::Id;
+
+    /// Current instruction address.
+    [[nodiscard]] u32 Here() const {
+        return static_cast<u32>(program.size());
+    }
+
+    /// Common format (arithmetic): dest.mask = op(src1.swz1, src2.swz2). src1 may be a float
+    /// uniform (7 bits), src2 only an input or temporary (5 bits; checked). `addr` selects relative
+    /// addressing of src1 (1: a0.x, 2: a0.y, 3: aL).
+    u32 Arith(Op op, DestRegister dest, const char* mask, SourceRegister src1, const char* swz1,
+              SourceRegister src2 = SourceRegister::MakeTemporary(0), const char* swz2 = "xyzw",
+              bool neg1 = false, bool neg2 = false, u32 addr = 0) {
+        REQUIRE(src2.GetRegisterType() != nihstro::RegisterType::FloatUniform);
+        SwizzlePattern pattern{};
+        pattern.hex = 0;
+        SetMask(pattern, mask);
+        SetSwizzle(pattern, 1, swz1);
+        SetSwizzle(pattern, 2, swz2);
+        pattern.negate_src1.Assign(neg1);
+        pattern.negate_src2.Assign(neg2);
+        Instruction instr{};
+        instr.hex = 0;
+        instr.opcode.Assign(op);
+        instr.common.dest.Assign(dest);
+        instr.common.src1.Assign(src1);
+        instr.common.src2.Assign(src2);
+        instr.common.address_register_index.Assign(addr);
+        instr.common.operand_desc_id.Assign(Pattern(pattern));
+        return Emit(instr);
+    }
+
+    /// MAD: dest.mask = src1 * src2 + src3; src2 may be a float uniform.
+    u32 Mad(DestRegister dest, const char* mask, SourceRegister src1, const char* swz1,
+            SourceRegister src2, const char* swz2, SourceRegister src3, const char* swz3) {
+        REQUIRE(src1.GetRegisterType() != nihstro::RegisterType::FloatUniform);
+        REQUIRE(src3.GetRegisterType() != nihstro::RegisterType::FloatUniform);
+        SwizzlePattern pattern{};
+        pattern.hex = 0;
+        SetMask(pattern, mask);
+        SetSwizzle(pattern, 1, swz1);
+        SetSwizzle(pattern, 2, swz2);
+        SetSwizzle(pattern, 3, swz3);
+        const u32 id = Pattern(pattern);
+        REQUIRE(id < 32);
+        Instruction instr{};
+        instr.hex = 0;
+        instr.opcode.Assign(Op::MAD);
+        instr.mad.dest.Assign(dest);
+        instr.mad.src1.Assign(src1);
+        instr.mad.src2.Assign(src2);
+        instr.mad.src3.Assign(src3);
+        instr.mad.operand_desc_id.Assign(id);
+        return Emit(instr);
+    }
+
+    using CompareOp = Instruction::Common::CompareOpType::Op;
+
+    /// CMP: cond.x = src1.x <op_x> src2.x, cond.y = src1.y <op_y> src2.y.
+    u32 Cmp(SourceRegister src1, const char* swz1, CompareOp op_x, CompareOp op_y,
+            SourceRegister src2, const char* swz2) {
+        REQUIRE(src2.GetRegisterType() != nihstro::RegisterType::FloatUniform);
+        SwizzlePattern pattern{};
+        pattern.hex = 0;
+        SetSwizzle(pattern, 1, swz1);
+        SetSwizzle(pattern, 2, swz2);
+        Instruction instr{};
+        instr.hex = 0;
+        instr.opcode.Assign(Op::CMP);
+        instr.common.src1.Assign(src1);
+        instr.common.src2.Assign(src2);
+        instr.common.compare_op.x.Assign(op_x);
+        instr.common.compare_op.y.Assign(op_y);
+        instr.common.operand_desc_id.Assign(Pattern(pattern));
+        return Emit(instr);
+    }
+
+    using FlowOp = Instruction::FlowControlType::Op;
+
+    /// Flow control with a condition on the cond flags (IFC, CALLC, JMPC, BREAKC).
+    u32 FlowCond(Op op, u32 dest_offset, u32 num_instructions, FlowOp cond_op, bool refx,
+                 bool refy) {
+        Instruction instr{};
+        instr.hex = 0;
+        instr.opcode.Assign(op);
+        instr.flow_control.dest_offset.Assign(dest_offset);
+        instr.flow_control.num_instructions.Assign(num_instructions);
+        instr.flow_control.op.Assign(cond_op);
+        instr.flow_control.refx.Assign(refx);
+        instr.flow_control.refy.Assign(refy);
+        return Emit(instr);
+    }
+
+    /// Flow control on a bool uniform (IFU, CALLU, JMPU) or int uniform (LOOP), or CALL.
+    u32 FlowUniform(Op op, u32 dest_offset, u32 num_instructions, u32 uniform_id) {
+        Instruction instr{};
+        instr.hex = 0;
+        instr.opcode.Assign(op);
+        instr.flow_control.dest_offset.Assign(dest_offset);
+        instr.flow_control.num_instructions.Assign(num_instructions);
+        if (op == Op::LOOP) {
+            instr.flow_control.int_uniform_id.Assign(uniform_id);
+        } else {
+            instr.flow_control.bool_uniform_id.Assign(uniform_id);
+        }
+        return Emit(instr);
+    }
+
+    u32 Simple(Op op) {
+        Instruction instr{};
+        instr.hex = 0;
+        instr.opcode.Assign(op);
+        return Emit(instr);
+    }
+
+    /// Rewrites the destination fields of a flow control instruction emitted earlier.
+    void PatchFlow(u32 address, u32 dest_offset, u32 num_instructions) {
+        Instruction instr{};
+        instr.hex = program[address];
+        instr.flow_control.dest_offset.Assign(dest_offset);
+        instr.flow_control.num_instructions.Assign(num_instructions);
+        program[address] = instr.hex;
+    }
+
+    [[nodiscard]] VertexShaderBinary Build() const {
+        return {program, swizzles};
+    }
+
+private:
+    u32 Emit(const Instruction& instr) {
+        program.push_back(instr.hex);
+        return Here() - 1;
+    }
+
+    u32 Pattern(const SwizzlePattern& pattern) {
+        for (u32 i = 0; i < swizzles.size(); ++i) {
+            if (swizzles[i] == pattern.hex) {
+                return i;
+            }
+        }
+        swizzles.push_back(pattern.hex);
+        REQUIRE(swizzles.size() <= 128);
+        return static_cast<u32>(swizzles.size() - 1);
+    }
+
+    static void SetMask(SwizzlePattern& pattern, const char* mask) {
+        for (const char* c = mask; *c; ++c) {
+            pattern.SetDestComponentEnabled(static_cast<u32>(Component(*c)), true);
+        }
+    }
+
+    static void SetSwizzle(SwizzlePattern& pattern, int src, const char* swizzle) {
+        for (int i = 0; i < 4; ++i) {
+            const char c = swizzle[std::min<std::size_t>(i, std::strlen(swizzle) - 1)];
+            const auto selector = static_cast<SwizzlePattern::Selector>(Component(c));
+            if (src == 1) {
+                pattern.SetSelectorSrc1(i, selector);
+            } else if (src == 2) {
+                pattern.SetSelectorSrc2(i, selector);
+            } else {
+                pattern.SetSelectorSrc3(i, selector);
+            }
+        }
+    }
+
+    static int Component(char c) {
+        switch (c) {
+        case 'x':
+            return 0;
+        case 'y':
+            return 1;
+        case 'z':
+            return 2;
+        default:
+            return 3;
+        }
+    }
+
+    std::vector<u32> program;
+    std::vector<u32> swizzles;
+};
+
+SourceRegister V(int i) {
+    return SourceRegister::MakeInput(i);
+}
+SourceRegister C(int i) {
+    return SourceRegister::MakeFloat(i);
+}
+SourceRegister R(int i) {
+    return SourceRegister::MakeTemporary(i);
+}
+DestRegister O(int i) {
+    return DestRegister::MakeOutput(i);
+}
+DestRegister T(int i) {
+    return DestRegister::MakeTemporary(i);
+}
+
+struct VsProgram {
+    const char* name;
+    VertexShaderBinary binary;
+    std::vector<Common::Vec4f> uniforms;
+    u32 bool_uniforms = 0;
+    std::array<u32, 4> int_uniforms{}; ///< x | y << 8 | z << 16 per uniform
+};
+
+/// Input color of the grid quads: (i / 4, j / 4, (i + j) % 2, 1), components in {0, .25, .5, .75}.
+VsProgram ArithmeticProgram() {
+    using Op = VsAsm::Op;
+    VsAsm a;
+    a.Arith(Op::MOV, O(0), "xyzw", V(0), "xyzw");
+    a.Arith(Op::MUL, T(0), "xyzw", C(0), "xyzw", V(1), "xyzw");          // [0, .5]
+    a.Arith(Op::ADD, T(1), "xyzw", C(1), "xyzw", R(0), "xyzw");          // [.25, .75]
+    a.Mad(T(2), "xyzw", R(1), "xyzw", C(2), "xyzw", R(0), "wzyx");       // t1 * .5 + t0.wzyx
+    a.Arith(Op::MAX, T(3), "xyzw", C(3), "xyzw", R(2), "xyzw");          // max(.3, t2)
+    a.Arith(Op::MIN, T(3), "xyzw", C(4), "xyzw", R(3), "xyzw");          // min(.9, t3)
+    a.Arith(Op::ADD, T(4), "xyzw", C(5), "xyzw", R(3), "yxwz", false, true); // .95 - t3.yxwz
+    a.Arith(Op::MOV, O(1), "xyz", R(4), "xyzw");
+    a.Arith(Op::MOV, O(1), "w", C(6), "x");
+    a.Simple(Op::END);
+    return {"arithmetic",
+            a.Build(),
+            {{.5f, .5f, .5f, .5f},
+             {.25f, .25f, .25f, .25f},
+             {.5f, .5f, .5f, .5f},
+             {.3f, .3f, .3f, .3f},
+             {.9f, .9f, .9f, .9f},
+             {.95f, .95f, .95f, .95f},
+             {1.f, 1.f, 1.f, 1.f}}};
+}
+
+VsProgram DotProductProgram() {
+    using Op = VsAsm::Op;
+    VsAsm a;
+    a.Arith(Op::MOV, O(0), "xyzw", V(0), "xyzw");
+    a.Arith(Op::DP3, O(1), "x", C(0), "xyzw", V(1), "xyzw");  // .3 (r + g + b)
+    a.Arith(Op::DP4, O(1), "y", C(1), "xyzw", V(1), "xyzw");  // .2 (r + g + b + a)
+    // DPH replaces src1.w by 1: src1.w = b here, so DP4 would give a different result for b = 0.
+    a.Arith(Op::MOV, T(5), "xyzw", C(2), "xyzw");
+    a.Arith(Op::DPH, O(1), "z", V(1), "xyzz", R(5), "xyzw");  // .1 (r + g + b) + .5
+    a.Arith(Op::DP3, T(0), "xyzw", C(3), "zyx", V(1), "xyzw"); // broadcast to every component
+    a.Arith(Op::MOV, O(1), "w", R(0), "w");
+    a.Simple(Op::END);
+    return {"dot_products",
+            a.Build(),
+            {{.3f, .3f, .3f, 9.f}, {.2f, .2f, .2f, .2f}, {.1f, .1f, .1f, .5f}, {.1f, .2f, .3f, 0.f}}};
+}
+
+VsProgram SpecialFunctionProgram() {
+    using Op = VsAsm::Op;
+    VsAsm a;
+    a.Arith(Op::MOV, O(0), "xyzw", V(0), "xyzw");
+    a.Arith(Op::ADD, T(0), "xyzw", C(0), "xyzw", V(1), "xyzw");    // 1 + color: [1, 2]
+    a.Arith(Op::RCP, T(1), "x", R(0), "x");                         // [.5, 1]
+    a.Arith(Op::RSQ, T(1), "y", R(0), "y");                         // [.707, 1]
+    a.Arith(Op::LG2, T(1), "z", R(0), "z");                         // [0, 1]
+    a.Arith(Op::EX2, T(1), "w", V(1), "x", R(0), "xyzw", true);     // 2^-r: [.59, 1]
+    a.Arith(Op::MUL, T(2), "xyzw", C(1), "xyzw", V(1), "xyzw");     // 3.9 * color
+    a.Arith(Op::FLR, T(2), "xyzw", R(2), "xyzw");                   // {0, 0, 1, 2}
+    a.Arith(Op::MUL, T(2), "xyzw", C(2), "xyzw", R(2), "xyzw");     // * .3
+    a.Arith(Op::ADD, T(3), "xyzw", C(3), "xyzw", R(1), "xyzw");     // t1 * ... see below
+    a.Mad(O(1), "xyzw", R(1), "xyzw", C(4), "xyzw", R(2), "yxzw");  // t1 * .6 + t2.yxzw * ...
+    a.Simple(Op::END);
+    return {"special_functions",
+            a.Build(),
+            {{1.f, 1.f, 1.f, 1.f},
+             {3.9f, 3.9f, 3.9f, 3.9f},
+             {.15f, .15f, .15f, .15f},
+             {0.f, 0.f, 0.f, 0.f},
+             {.6f, .6f, .6f, .6f}}};
+}
+
+VsProgram CompareProgram() {
+    using Op = VsAsm::Op;
+    VsAsm a;
+    a.Arith(Op::MOV, O(0), "xyzw", V(0), "xyzw");
+    a.Arith(Op::SGE, T(0), "xyzw", C(0), "xyzw", V(1), "xyzw");          // .4 >= color
+    a.Arith(Op::SLT, T(1), "xyzw", C(1), "xyzw", V(1), "yzxw");          // .6 < color.yzx
+    a.Arith(Op::MUL, T(0), "xyzw", C(2), "xyzw", R(0), "xyzw");          // * .5
+    a.Mad(O(1), "xyzw", R(1), "xyzw", C(3), "xyzw", R(0), "xyzw");       // t1 * .4 + t0
+    a.Simple(Op::END);
+    return {"set_on_compare",
+            a.Build(),
+            {{.4f, .4f, .4f, .4f}, {.6f, .6f, .6f, .6f}, {.5f, .5f, .5f, .5f}, {.4f, .4f, .4f, .4f}}};
+}
+
+VsProgram BranchProgram() {
+    using Op = VsAsm::Op;
+    using CompareOp = VsAsm::CompareOp;
+    using FlowOp = VsAsm::FlowOp;
+    VsAsm a;
+    a.Arith(Op::MOV, O(0), "xyzw", V(0), "xyzw");
+    a.Arith(Op::MOV, T(0), "xyzw", C(0), "xyzw"); // default color
+    // IFU b0 (true): t0.x = .9 else t0.x = .1
+    const u32 ifu = a.FlowUniform(Op::IFU, 0, 0, 0);
+    a.Arith(Op::MOV, T(0), "x", C(1), "x");
+    const u32 ifu_else = a.Here();
+    a.Arith(Op::MOV, T(0), "x", C(1), "y");
+    a.PatchFlow(ifu, ifu_else, 1);
+    // IFU b1 (false): t0.w = .2 else t0.w = .8
+    const u32 ifu2 = a.FlowUniform(Op::IFU, 0, 0, 1);
+    a.Arith(Op::MOV, T(0), "w", C(1), "z");
+    const u32 ifu2_else = a.Here();
+    a.Arith(Op::MOV, T(0), "w", C(1), "w");
+    a.PatchFlow(ifu2, ifu2_else, 1);
+    // CMP .4 <= color.x, .4 > color.y; IFC (x && y): t0.y = .7 else t0.y = .3
+    a.Cmp(C(2), "xy", CompareOp::LessEqual, CompareOp::GreaterThan, V(1), "xy");
+    const u32 ifc = a.FlowCond(Op::IFC, 0, 0, FlowOp::And, true, true);
+    a.Arith(Op::MOV, T(0), "y", C(3), "x");
+    const u32 ifc_else = a.Here();
+    a.Arith(Op::MOV, T(0), "y", C(3), "y");
+    a.PatchFlow(ifc, ifc_else, 1);
+    // IFC (JustY: !y): t0.z += .25 (no else block)
+    const u32 ifc2 = a.FlowCond(Op::IFC, 0, 0, FlowOp::JustY, false, false);
+    a.Arith(Op::ADD, T(0), "z", C(3), "z", R(0), "z");
+    a.PatchFlow(ifc2, a.Here(), 0);
+    // JMPC (Or: x || !y) over one instruction.
+    const u32 jmpc = a.FlowCond(Op::JMPC, 0, 0, FlowOp::Or, true, false);
+    a.Arith(Op::MUL, T(0), "z", C(3), "w", R(0), "z");
+    a.PatchFlow(jmpc, a.Here(), 0);
+    // JMPU b0 (num_instructions bit 0 clear: jump if b0) over one instruction.
+    const u32 jmpu = a.FlowUniform(Op::JMPU, 0, 0, 0);
+    a.Arith(Op::MOV, T(0), "x", C(0), "x");
+    a.PatchFlow(jmpu, a.Here(), 0);
+    a.Arith(Op::MOV, O(1), "xyzw", R(0), "xyzw");
+    a.Simple(Op::END);
+    return {"branches",
+            a.Build(),
+            {{.5f, .5f, .5f, .5f}, {.9f, .1f, .2f, .8f}, {.4f, .4f, 0.f, 0.f}, {.7f, .3f, .25f, .5f}},
+            /*bool_uniforms=*/0b01};
+}
+
+VsProgram LoopProgram() {
+    using Op = VsAsm::Op;
+    using CompareOp = VsAsm::CompareOp;
+    using FlowOp = VsAsm::FlowOp;
+    VsAsm a;
+    a.Arith(Op::MOV, O(0), "xyzw", V(0), "xyzw");
+    a.Arith(Op::MOV, T(0), "xyzw", C(0), "xyzw");   // accumulators: 0
+    a.Arith(Op::MOV, T(1), "xyzw", V(1), "xyzw");
+    // LOOP i0 (count 3 -> 4 iterations, aL = 0, step 1): t0.x += .1; t0.y += c[4 + aL].y
+    const u32 loop = a.FlowUniform(Op::LOOP, 0, 0, 0);
+    a.Arith(Op::ADD, T(0), "x", C(1), "x", R(0), "x");
+    a.Arith(Op::ADD, T(0), "y", C(4), "y", R(0), "y", false, false, 3); // relative to aL
+    // IFC inside the loop: t0.w += .05 while t1.x (reduced by .1 each iteration) is >= .25
+    a.Arith(Op::ADD, T(1), "x", C(1), "y", R(1), "x");                   // t1.x -= .1
+    a.Cmp(C(1), "zz", CompareOp::LessEqual, CompareOp::LessEqual, R(1), "xx");
+    const u32 loop_if = a.FlowCond(Op::IFC, 0, 0, FlowOp::JustX, true, false);
+    a.Arith(Op::ADD, T(0), "w", C(1), "w", R(0), "w");
+    a.PatchFlow(loop_if, a.Here(), 0);
+    const u32 loop_end = a.Here();
+    a.Arith(Op::ADD, T(0), "z", C(1), "w", R(0), "z");                   // t0.z += .05
+    a.PatchFlow(loop, loop_end, 0);
+    // CALL a subroutine at the end of the program: t0.w += .6
+    const u32 call = a.FlowUniform(Op::CALL, 0, 0, 0);
+    // MOVA a0.x = 2 (from c2.x), then relative read c[4 + a0.x] = c6
+    a.Arith(Op::MOVA, DestRegister::MakeOutput(0), "x", C(2), "x");
+    a.Arith(Op::MOV, T(2), "xyzw", C(4), "xyzw", R(0), "xyzw", false, false, 1);
+    a.Arith(Op::ADD, T(0), "xyz", R(2), "xyz", R(0), "xyz");
+    a.Arith(Op::MOV, O(1), "xyzw", R(0), "xyzw");
+    a.Simple(Op::END);
+    const u32 subroutine = a.Here();
+    a.Arith(Op::ADD, T(0), "w", C(3), "x", R(0), "w");
+    a.PatchFlow(call, subroutine, 1);
+    return {"loops_calls_relative",
+            a.Build(),
+            {{0.f, 0.f, 0.f, 0.f},
+             {.1f, -.1f, .25f, .05f},
+             {2.f, 0.f, 0.f, 0.f},
+             {.6f, 0.f, 0.f, 0.f},
+             {0.f, .05f, 0.f, 0.f},  // c4..c7: per-iteration increments of t0.y / a0.x target
+             {0.f, .1f, 0.f, 0.f},
+             {.05f, .15f, .1f, 0.f},
+             {0.f, .2f, 0.f, 0.f}},
+            0,
+            {3u | (0u << 8) | (1u << 16), 0, 0, 0}};
+}
+
+/// BREAKC inside a loop. The hardware vertex shader path may not support it (the GLSL
+/// decompiler does not): the draw must then fall back to the software vertex path, with the same
+/// result.
+VsProgram BreakProgram() {
+    using Op = VsAsm::Op;
+    using CompareOp = VsAsm::CompareOp;
+    using FlowOp = VsAsm::FlowOp;
+    VsAsm a;
+    a.Arith(Op::MOV, O(0), "xyzw", V(0), "xyzw");
+    a.Arith(Op::MOV, T(0), "xyzw", C(0), "xyzw");
+    a.Arith(Op::MOV, T(1), "xyzw", V(1), "xyzw");
+    const u32 loop = a.FlowUniform(Op::LOOP, 0, 0, 0);
+    a.Arith(Op::ADD, T(0), "x", C(1), "x", R(0), "x");                   // t0.x += .1
+    a.Arith(Op::ADD, T(1), "x", C(1), "y", R(1), "x");                   // t1.x -= .1
+    a.Cmp(C(1), "zz", CompareOp::GreaterThan, CompareOp::GreaterThan, R(1), "xx");
+    a.FlowCond(Op::BREAKC, 0, 0, FlowOp::JustX, true, false);           // break if t1.x < .25
+    const u32 loop_end = a.Here();
+    a.Arith(Op::ADD, T(0), "y", C(1), "w", R(0), "y");                   // t0.y += .2
+    a.PatchFlow(loop, loop_end, 0);
+    a.Arith(Op::MOV, O(1), "xyzw", R(0), "xyzw");
+    a.Simple(Op::END);
+    return {"break",
+            a.Build(),
+            {{0.f, 0.f, .5f, 1.f}, {.1f, -.1f, .25f, .2f}},
+            0,
+            {3u | (0u << 8) | (1u << 16), 0, 0, 0}};
+}
+
+PipelineDraw ProgramDraw(const VsProgram& program) {
+    return {program.binary, Grid(4), program.uniforms, [program](Pica::RegsInternal& regs) {
+                regs.vs.bool_uniforms.Assign(program.bool_uniforms);
+                for (u32 i = 0; i < 4; ++i) {
+                    regs.vs.int_uniforms[i].x.Assign(program.int_uniforms[i] & 0xFF);
+                    regs.vs.int_uniforms[i].y.Assign((program.int_uniforms[i] >> 8) & 0xFF);
+                    regs.vs.int_uniforms[i].z.Assign((program.int_uniforms[i] >> 16) & 0xFF);
+                }
+            }};
+}
+
+} // Anonymous namespace
+
+TEST_CASE("Vertex shader BREAKC (accelerated or software fallback)", "[metal][t5][t5pipe][t5vs]") {
+    REQUIRE_METAL_DEVICE();
+    const FramebufferSetup fb{};
+    CheckFramebufferScenario(CurrentTestName(), fb,
+                             PipelineScenario(fb, {ProgramDraw(BreakProgram())}, false), EDGES);
+}
+
+TEST_CASE("Vertex shader instruction set", "[metal][t5][t5pipe][t5vs]") {
+    REQUIRE_METAL_DEVICE();
+    const auto program = GENERATE(ArithmeticProgram(), DotProductProgram(),
+                                  SpecialFunctionProgram(), CompareProgram(), BranchProgram(),
+                                  LoopProgram());
+    INFO(program.name);
+    const FramebufferSetup fb{};
+    const PipelineDraw draw = ProgramDraw(program);
+    CheckFramebufferScenario(fmt::format("{}_{}", CurrentTestName(), program.name), fb,
+                             PipelineScenario(fb, {draw}), EDGES);
 }
