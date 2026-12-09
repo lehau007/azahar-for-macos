@@ -14,7 +14,11 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <algorithm>
 #include <memory>
+#include <optional>
+#include <string>
+#include <thread>
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 
@@ -32,14 +36,32 @@ constexpr Tolerance EDGES{2, 0.015};
 class ScopedCompileDelay {
 public:
     explicit ScopedCompileDelay(u32 ms) {
-        setenv("AZAHAR_MTL_TEST_COMPILE_DELAY_MS", fmt::format("{}", ms).c_str(), 1);
+        // Restored afterwards: the whole suite may run with a delay set by the caller.
+        if (const char* previous = std::getenv(VARIABLE)) {
+            saved = previous;
+        }
+        setenv(VARIABLE, fmt::format("{}", ms).c_str(), 1);
     }
     ~ScopedCompileDelay() {
-        unsetenv("AZAHAR_MTL_TEST_COMPILE_DELAY_MS");
+        if (saved) {
+            setenv(VARIABLE, saved->c_str(), 1);
+        } else {
+            unsetenv(VARIABLE);
+        }
     }
     ScopedCompileDelay(const ScopedCompileDelay&) = delete;
     ScopedCompileDelay& operator=(const ScopedCompileDelay&) = delete;
+
+private:
+    static constexpr const char* VARIABLE = "AZAHAR_MTL_TEST_COMPILE_DELAY_MS";
+    std::optional<std::string> saved;
 };
+
+/// Number of shader compile workers, same formula as NumWorkerThreads() in
+/// mtl_pipeline_cache.cpp (keep in sync).
+u32 ShaderWorkerCount() {
+    return std::max(std::thread::hardware_concurrency(), 2U) / 2;
+}
 
 /// cells x cells quads covering the viewport (scaled by `scale` around the center), colored by
 /// position, as a triangle list of position + color vertices.
@@ -150,8 +172,12 @@ TEST_CASE("Shader compilation does not block the emulation thread", "[metal][t9]
     CHECK(timings->accelerated == count);
     // The emulation thread never waits for a compilation.
     CHECK(timings->draws_s * 1e3 < delay_ms);
-    // The compilations of one frame run concurrently.
-    CHECK(timings->total_s * 1e3 < 4 * delay_ms);
+    // The compilations of one frame run concurrently: they take as many delays as there are
+    // waves of `workers` compilations, plus two delays of margin.
+    const u32 workers = ShaderWorkerCount();
+    const u32 waves = (count + workers - 1) / workers;
+    INFO(fmt::format("{} shader workers: {} waves", workers, waves));
+    CHECK(timings->total_s * 1e3 < (waves + 2) * delay_ms);
 }
 
 TEST_CASE("Draws without new shaders are not delayed by the compile workers", "[metal][t9]") {
