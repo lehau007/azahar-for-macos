@@ -302,6 +302,56 @@ screenshots per scale (18 LCD, 17 present) are byte-identical between the two pa
 - The remaining frames over 33 ms (1-2 per run) include no shader or pipeline creation. Vulkan
   has the same number of them.
 
+### Cold cache compile time (2026-12-09)
+
+With a cold macOS Metal cache, the first version of the direct MSL made `newLibrary` about 2x
+slower than the SPIRV-Cross output, and `newRenderPipelineState` about 13% slower. Found by
+compiling the 88 shaders of the first 5400 frames (1x) one by one, each cold (a unique entry
+point name defeats both caches), with the compile options of `CompileMsl`:
+
+| Cause | Cost |
+|---|---|
+| Combined samplers holding textures by value, plain texture functions: every shader instantiates `texture2d<float>`, `texturecube<float>`, `texture2d<uint>` and `texture_buffer<float>` | about 13 ms per texture class |
+| Whole prelude in every shader (about 60 plain overloads) | about 8 ms |
+| A texture or combined sampler held by value in the shader struct | 1-3 ms |
+| Integer min/max/clamp as plain overloads | about 2 ms |
+| Default member initializers of the vertex shader struct (outputs, registers, `gl_ClipDistance[2] = {}`) | vertex pipeline creation 10-18% slower in total, 2x for small shaders |
+| Member functions not always_inline (SPIRV-Cross marks every function always_inline) | pipeline creation about 15% slower (vertex), 7% (fragment) |
+
+Fixes (`msl_prelude.cpp`, `glsl_fs_shader_gen.cpp`, `glsl_shader_gen.cpp`, decompiler):
+- The samplers reference the entry point parameters, the texture functions are templates.
+- The prelude has only the parts the shader uses. Overloads for many types are templates; float
+  min/max/clamp stay plain functions, so they resolve as before.
+- The vertex shader struct has no default member initializers; `exec_shader` sets the PICA
+  registers.
+- `#pragma clang attribute` makes the struct member functions always_inline. `sanitize_mul` is a
+  free function instead: always inlined, it made `newLibrary` about 18% slower for vertex
+  shaders.
+- The fragment shader defines only the texture unit samplers it calls.
+
+Per-shader cold compiles, same shaders, 3 interleaved rounds (totals in ms):
+
+| | vertex `newLibrary` | fragment `newLibrary` | vertex pipeline | fragment pipeline |
+|---|---:|---:|---:|---:|
+| glslang + SPIRV-Cross | 1115-1120 | 1982-1991 | 727-729 | 880-881 |
+| direct MSL, before | 1806-1809 | 4770-4788 | 922-928 | 930-935 |
+| direct MSL, after | 934-948 | 2137-2139 | 727-737 | 879-882 |
+
+The fragment shaders still take about 2 ms more each to compile (about 1 ms the prelude parts
+they use, about 1 ms the struct and helper functions they do not call); the vertex shaders take
+about 9 ms less.
+
+Game, cold cache, 1x, frames 1-5400 (`newLibrary` 87 shaders, pipelines 83). The machine load
+changed between runs; the last pair ran back to back on a quiet machine:
+
+| Run | `newLibrary` ms | pipelines ms | fps | max ms |
+|---|---:|---:|---:|---:|
+| glslang + SPIRV-Cross | 3141, 3095, 3001 | 3055, 3052, 2995 | 185.0, 117.1, 329.1 | 1305, 1316, 1285 |
+| direct MSL | 3164, 3200, 2969 | 3089, 3124, 2975 | 187.4, 186.7, 339.2 | 1169, 1196, 1151 |
+
+glslang and SPIRV-Cross add about 400 ms more to the old path.
+Warm 4x after the change: 525.5 fps, p99.9 13.3 ms, max 37.3 ms, 66 shaders in 4.0 ms.
+
 ## Open questions
 
 - Fixed-function blending when it is already exact. It may not be worth it: Apple GPUs blend in
