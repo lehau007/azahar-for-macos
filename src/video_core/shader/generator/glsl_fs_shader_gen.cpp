@@ -15,9 +15,17 @@ bool UseMetalShaderMerger() {
     return !fixed;
 }
 
-bool UseMetalIntegerTev() {
+/// True for the exact TEV combiners (8-bit PICA math), false for the OpenGL/Vulkan float ones.
+bool UseMetalExactTev() {
     static const bool use_float = MetalExperiment("AZAHAR_MTL_EXP_FLOAT_TEV");
     return !use_float;
+}
+
+/// True for the previous implementation of the exact TEV combiners and output merger with int32
+/// math (A/B measurements only). The default computes the same results with fp32.
+bool UseMetalIntegerMath() {
+    static const bool use_int = MetalExperiment("AZAHAR_MTL_EXP_INT_MERGE");
+    return use_int;
 }
 
 bool LogicOpReadsDest(FramebufferRegs::LogicOp op) {
@@ -31,6 +39,42 @@ bool LogicOpReadsDest(FramebufferRegs::LogicOp op) {
         return false;
     default:
         return true;
+    }
+}
+
+/// True for the blend factors that read the destination color.
+bool BlendFactorReadsDest(FramebufferRegs::BlendFactor factor) {
+    using BlendFactor = FramebufferRegs::BlendFactor;
+    switch (factor) {
+    case BlendFactor::DestColor:
+    case BlendFactor::OneMinusDestColor:
+    case BlendFactor::DestAlpha:
+    case BlendFactor::OneMinusDestAlpha:
+    case BlendFactor::SourceAlphaSaturate:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// True if the blend result of a channel group depends on the destination color: a Zero
+/// destination factor makes the destination term 0 for every equation.
+bool BlendReadsDest(const BlendConfig& blend) {
+    return blend.dst_factor != FramebufferRegs::BlendFactor::Zero ||
+           BlendFactorReadsDest(blend.src_factor) || BlendFactorReadsDest(blend.dst_factor);
+}
+
+/// Bits per channel (r, g, b, a) of a PICA color buffer format.
+std::array<u32, 4> ColorFormatBits(FramebufferRegs::ColorFormat format) {
+    switch (format) {
+    case FramebufferRegs::ColorFormat::RGB5A1:
+        return {5, 5, 5, 1};
+    case FramebufferRegs::ColorFormat::RGB565:
+        return {5, 6, 5, 8};
+    case FramebufferRegs::ColorFormat::RGBA4:
+        return {4, 4, 4, 4};
+    default:
+        return {8, 8, 8, 8};
     }
 }
 } // Anonymous namespace
@@ -141,8 +185,14 @@ FragmentModule::FragmentModule(const FSConfig& config_, const UserConfig& user_,
         // Metal has no logic ops and its fixed-function blending/format conversion rounds where
         // the PICA truncates: the output merger runs in the shader (programmable blending).
         metal_output_merger = true;
-        use_framebuffer_fetch = config.framebuffer.alphablend_enable ||
-                                LogicOpReadsDest(config.framebuffer.logic_op);
+        if (config.framebuffer.alphablend_enable) {
+            // The integer merger always reads the destination when blending (kept as it was
+            // for A/B measurements).
+            use_framebuffer_fetch = UseMetalIntegerMath() || BlendReadsDest(metal_rgb_blend) ||
+                                    BlendReadsDest(metal_alpha_blend);
+        } else {
+            use_framebuffer_fetch = LogicOpReadsDest(config.framebuffer.logic_op);
+        }
     }
     out.reserve(RESERVE_SIZE);
     DefineExtensions();
@@ -456,8 +506,63 @@ void FragmentModule::AppendAlphaCombiner(Pica::TexturingRegs::TevStageConfig::Op
 }
 
 void FragmentModule::AppendMetalCombiner(Pica::TexturingRegs::TevStageConfig::Operation operation,
-                                         std::string_view inputs, std::string_view int_type,
-                                         std::string_view float_type) {
+                                         std::string_view inputs, std::string_view type) {
+    using Operation = Pica::TexturingRegs::TevStageConfig::Operation;
+    // The PICA combiners work on 8-bit integers and truncate divisions (see
+    // SwRenderer::ColorCombine); float math rounds and the stage scales amplify the difference.
+    // This is the integer math of AppendMetalIntegerCombiner on integer-valued fp32 numbers
+    // (Apple GPUs run fp32 FMA at full rate but emulate integer division by 255):
+    //  - every product and sum is an integer of magnitude below 2^24 (at most 2 * 255 * 255), so
+    //    it is exact in fp32 whatever the evaluation order or FMA contraction;
+    //  - the truncating division x / 255 of an integer 0 <= x <= 130050 is floor((x + 0.5) / 255),
+    //    computed as floor(x * (1.0 / 255.0) + 0.5 / 255.0) (one FMA): (x + 0.5) / 255 is at
+    //    least 0.5 / 255 (~2e-3) away from an integer, while the rounding error of the constants
+    //    and of the arithmetic (in any order, fused or not) is below 511 * 2^-22 (~1.2e-4), so
+    //    floor() is exact, also with fast math. Checked exhaustively for every input on the CPU
+    //    and on the GPU in every Metal math mode.
+    // The results are equal to the integer version bit for bit.
+    const auto input = [&](u32 i) { return fmt::format("round({}_{} * 255.0)", inputs, i); };
+    const auto div255 = [](std::string_view x) {
+        return fmt::format("floor(({}) * (1.0 / 255.0) + (0.5 / 255.0))", x);
+    };
+    const std::string a = input(1);
+    const std::string b = input(2);
+    const std::string c = input(3);
+    const std::string result = [&]() -> std::string {
+        switch (operation) {
+        case Operation::Replace:
+            return a;
+        case Operation::Modulate:
+            return div255(fmt::format("{} * {}", a, b));
+        case Operation::Add:
+            return fmt::format("{} + {}", a, b);
+        case Operation::AddSigned:
+            return fmt::format("{} + {} - 128.0", a, b);
+        case Operation::Lerp:
+            return div255(fmt::format("{0} * {2} + {1} * (255.0 - {2})", a, b, c));
+        case Operation::Subtract:
+            return fmt::format("{} - {}", a, b);
+        case Operation::MultiplyThenAdd:
+            return div255(fmt::format("{} * {} + 255.0 * {}", a, b, c));
+        case Operation::AddThenMultiply:
+            return div255(fmt::format("min({} + {}, 255.0) * {}", a, b, c));
+        case Operation::Dot3_RGB:
+        case Operation::Dot3_RGBA:
+            if (type == "vec3") {
+                return fmt::format("vec3(tev_dot3({}, {}))", a, b);
+            }
+            [[fallthrough]];
+        default:
+            LOG_CRITICAL(Render, "Unknown combiner operation: {}", operation);
+            return fmt::format("{}(0.0)", type);
+        }
+    }();
+    out += fmt::format("clamp({}, 0.0, 255.0) * (1.0 / 255.0)", result);
+}
+
+void FragmentModule::AppendMetalIntegerCombiner(
+    Pica::TexturingRegs::TevStageConfig::Operation operation, std::string_view inputs,
+    std::string_view int_type, std::string_view float_type) {
     using Operation = Pica::TexturingRegs::TevStageConfig::Operation;
     // The PICA combiners work on 8-bit integers and truncate divisions (see
     // SwRenderer::ColorCombine); float math rounds and the stage scales amplify the difference.
@@ -488,7 +593,7 @@ void FragmentModule::AppendMetalCombiner(Pica::TexturingRegs::TevStageConfig::Op
         case Operation::Dot3_RGB:
         case Operation::Dot3_RGBA:
             if (int_type == "ivec3") {
-                return fmt::format("ivec3(tev_dot3({}, {}))", a, b);
+                return fmt::format("ivec3(tev_dot3_int({}, {}))", a, b);
             }
             [[fallthrough]];
         default:
@@ -538,9 +643,13 @@ void FragmentModule::WriteTevStage(u32 index) {
         AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
 
         // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
-        if (profile.is_metal && UseMetalIntegerTev()) {
+        if (profile.is_metal && UseMetalExactTev()) {
             out += fmt::format(";\nvec3 color_output_{} = ", index);
-            AppendMetalCombiner(stage.color_op, "color_results", "ivec3", "vec3");
+            if (UseMetalIntegerMath()) {
+                AppendMetalIntegerCombiner(stage.color_op, "color_results", "ivec3", "vec3");
+            } else {
+                AppendMetalCombiner(stage.color_op, "color_results", "vec3");
+            }
             out += ";\n";
         } else {
             out += fmt::format(";\nvec3 color_output_{} = byteround(", index);
@@ -559,9 +668,13 @@ void FragmentModule::WriteTevStage(u32 index) {
             out += ";\nalpha_results_3 = ";
             AppendAlphaModifier(stage.alpha_modifier3, stage.alpha_source3, index);
 
-            if (profile.is_metal && UseMetalIntegerTev()) {
+            if (profile.is_metal && UseMetalExactTev()) {
                 out += fmt::format(";\nfloat alpha_output_{} = ", index);
-                AppendMetalCombiner(stage.alpha_op, "alpha_results", "int", "float");
+                if (UseMetalIntegerMath()) {
+                    AppendMetalIntegerCombiner(stage.alpha_op, "alpha_results", "int", "float");
+                } else {
+                    AppendMetalCombiner(stage.alpha_op, "alpha_results", "float");
+                }
                 out += ";\n";
             } else {
                 out += fmt::format(";\nfloat alpha_output_{} = byteround(", index);
@@ -974,7 +1087,11 @@ do {
 
 void FragmentModule::WriteLogicOp() {
     if (metal_output_merger) {
-        WriteMetalOutputMerger();
+        if (UseMetalIntegerMath()) {
+            WriteMetalIntegerOutputMerger();
+        } else {
+            WriteMetalOutputMerger();
+        }
         return;
     }
     const auto logic_op = config.framebuffer.logic_op.Value();
@@ -1007,6 +1124,203 @@ void FragmentModule::WriteLogicOp() {
 }
 
 void FragmentModule::WriteMetalOutputMerger() {
+    using LogicOp = FramebufferRegs::LogicOp;
+    using BlendEquation = FramebufferRegs::BlendEquation;
+    using BlendFactor = FramebufferRegs::BlendFactor;
+    const bool blend = config.framebuffer.alphablend_enable != 0;
+    const LogicOp logic_op = config.framebuffer.logic_op.Value();
+    if (!blend && logic_op == LogicOp::NoOp) {
+        // Implemented with a zero color write mask (depth/stencil are still written).
+        return;
+    }
+
+    // Bits per channel of the color buffer. The PICA output merger works on 8-bit channels:
+    // the destination is expanded by bit replication and the result truncated to the format.
+    const auto color_format = config.framebuffer.color_format.Value();
+    const std::array<u32, 4> bits = ColorFormatBits(color_format);
+    const bool packed = bits != std::array<u32, 4>{8, 8, 8, 8};
+    if (!blend && logic_op == LogicOp::Copy && !packed) {
+        // The fixed-function conversion of the byte-rounded color is already exact.
+        return;
+    }
+
+    // Same math as WriteMetalIntegerOutputMerger (SwRenderer EvaluateBlendEquation / LogicOp) on
+    // integer-valued fp32 channels, except for the bitwise logic ops. Products and sums are
+    // integers of magnitude <= 2 * 255 * 255 < 2^24, exact in any order; the truncating division
+    // by 255 is the floor() form explained in AppendMetalCombiner. A negative blend result
+    // (Subtract / ReverseSubtract) floors to a negative value and is clamped to 0 like the
+    // truncated integer one.
+    const auto vec4_of = [&](auto&& value) {
+        return fmt::format("vec4({}, {}, {}, {})", value(bits[0]), value(bits[1]), value(bits[2]),
+                           value(bits[3]));
+    };
+    const std::string max_values =
+        vec4_of([](u32 n) { return fmt::format("{}.0", (1u << n) - 1); });
+    out += "{\n";
+    out += "vec4 src_bits = round(clamp(color, 0.0, 1.0) * 255.0);\n";
+    if (use_framebuffer_fetch) {
+        out += fmt::format("vec4 dst_raw = round(subpassLoad(fb_color) * {});\n", max_values);
+        constexpr std::array<char, 4> components{'x', 'y', 'z', 'w'};
+        std::array<std::string, 4> expand;
+        for (std::size_t i = 0; i < 4; ++i) {
+            const char c = components[i];
+            if (bits[i] == 8) {
+                expand[i] = fmt::format("dst_raw.{}", c);
+            } else if (bits[i] == 1) {
+                expand[i] = fmt::format("dst_raw.{} * 255.0", c);
+            } else {
+                // Bit replication (q << (8 - n)) | (q >> (2n - 8)): the two parts do not overlap,
+                // so it is a sum; the scalings by powers of two and floor() are exact (checked
+                // for every q of 4, 5 and 6 bits).
+                expand[i] =
+                    fmt::format("(dst_raw.{0} * {1}.0 + floor(dst_raw.{0} * (1.0 / {2}.0)))", c,
+                                1u << (8 - bits[i]), 1u << (2 * bits[i] - 8));
+            }
+        }
+        if (color_format == FramebufferRegs::ColorFormat::RGB8) {
+            // Formats without alpha read back as opaque, like the PICA.
+            expand[3] = "255.0";
+        }
+        out += fmt::format("vec4 dst_bits = vec4({}, {}, {}, {});\n", expand[0], expand[1],
+                           expand[2], expand[3]);
+    } else {
+        // Not read by this blend configuration / logic op (see the constructor).
+        out += "vec4 dst_bits = vec4(0.0);\n";
+    }
+
+    if (blend) {
+        out += "vec4 const_bits = round(clamp(blend_color, 0.0, 1.0) * 255.0);\n";
+        const auto get_factor = [](BlendFactor factor) -> std::string {
+            switch (factor) {
+            case BlendFactor::Zero:
+                return "vec4(0.0)";
+            case BlendFactor::One:
+                return "vec4(255.0)";
+            case BlendFactor::SourceColor:
+                return "src_bits";
+            case BlendFactor::OneMinusSourceColor:
+                return "(vec4(255.0) - src_bits)";
+            case BlendFactor::DestColor:
+                return "dst_bits";
+            case BlendFactor::OneMinusDestColor:
+                return "(vec4(255.0) - dst_bits)";
+            case BlendFactor::SourceAlpha:
+                return "vec4(src_bits.w)";
+            case BlendFactor::OneMinusSourceAlpha:
+                return "vec4(255.0 - src_bits.w)";
+            case BlendFactor::DestAlpha:
+                return "vec4(dst_bits.w)";
+            case BlendFactor::OneMinusDestAlpha:
+                return "vec4(255.0 - dst_bits.w)";
+            case BlendFactor::ConstantColor:
+                return "const_bits";
+            case BlendFactor::OneMinusConstantColor:
+                return "(vec4(255.0) - const_bits)";
+            case BlendFactor::ConstantAlpha:
+                return "vec4(const_bits.w)";
+            case BlendFactor::OneMinusConstantAlpha:
+                return "vec4(255.0 - const_bits.w)";
+            case BlendFactor::SourceAlphaSaturate:
+                return "vec4(vec3(min(src_bits.w, 255.0 - dst_bits.w)), 255.0)";
+            default:
+                LOG_CRITICAL(HW_GPU, "Unknown blend factor {}", factor);
+                return "vec4(255.0)";
+            }
+        };
+        const auto get_equation = [](BlendEquation eq) -> std::string_view {
+            switch (eq) {
+            case BlendEquation::Add:
+                return "S + D";
+            case BlendEquation::Subtract:
+                return "S - D";
+            case BlendEquation::ReverseSubtract:
+                return "D - S";
+            case BlendEquation::Min:
+                return "min(S, D)";
+            case BlendEquation::Max:
+                return "max(S, D)";
+            default:
+                LOG_CRITICAL(HW_GPU, "Unknown blend equation {}", eq);
+                return "S + D";
+            }
+        };
+        const auto write_channels = [&](const BlendConfig& cfg, std::string_view swizzle,
+                                        std::string_view type) {
+            std::string expr{get_equation(cfg.eq)};
+            // Replace the S/D placeholders (each appears exactly once).
+            expr.replace(expr.find('S'), 1, "blend_s");
+            expr.replace(expr.find('D'), 1, "blend_d");
+            out += "{\n";
+            out += fmt::format("{} blend_s = (src_bits * {}).{};\n", type,
+                               get_factor(cfg.src_factor), swizzle);
+            out += fmt::format("{} blend_d = (dst_bits * {}).{};\n", type,
+                               get_factor(cfg.dst_factor), swizzle);
+            out += fmt::format(
+                "res.{} = clamp(floor(({}) * (1.0 / 255.0) + (0.5 / 255.0)), 0.0, 255.0);\n",
+                swizzle, expr);
+            out += "}\n";
+        };
+        out += "vec4 res;\n";
+        write_channels(metal_rgb_blend, "xyz", "vec3");
+        write_channels(metal_alpha_blend, "w", "float");
+    } else {
+        // Logic ops on 8-bit channels; the bitwise ones need integers.
+        const std::string_view op = [&]() -> std::string_view {
+            switch (logic_op) {
+            case LogicOp::Clear:
+                return "vec4(0.0)";
+            case LogicOp::Copy:
+                return "src_bits";
+            case LogicOp::Set:
+                return "vec4(255.0)";
+            case LogicOp::CopyInverted:
+                return "vec4(255.0) - src_bits";
+            case LogicOp::Invert:
+                return "vec4(255.0) - dst_bits";
+            case LogicOp::And:
+                return "vec4(src_u & dst_u)";
+            case LogicOp::AndReverse:
+                return "vec4(src_u & ~dst_u & 0xFFu)";
+            case LogicOp::Nand:
+                return "vec4(~(src_u & dst_u) & 0xFFu)";
+            case LogicOp::Or:
+                return "vec4(src_u | dst_u)";
+            case LogicOp::Nor:
+                return "vec4(~(src_u | dst_u) & 0xFFu)";
+            case LogicOp::Xor:
+                return "vec4(src_u ^ dst_u)";
+            case LogicOp::Equiv:
+                return "vec4(~(src_u ^ dst_u) & 0xFFu)";
+            case LogicOp::AndInverted:
+                return "vec4(~src_u & dst_u)";
+            case LogicOp::OrReverse:
+                return "vec4((src_u | ~dst_u) & 0xFFu)";
+            case LogicOp::OrInverted:
+                return "vec4((~src_u | dst_u) & 0xFFu)";
+            default:
+                LOG_CRITICAL(HW_GPU, "Unhandled logic_op {:x}", logic_op);
+                return "src_bits";
+            }
+        }();
+        if (op.find("_u") != std::string_view::npos) {
+            out += "uvec4 src_u = uvec4(src_bits);\nuvec4 dst_u = uvec4(dst_bits);\n";
+        }
+        out += fmt::format("vec4 res = {};\n", op);
+    }
+    // Truncate to the format (floor of a division by a power of two, exact) and output an exact
+    // unorm value q / (2^n - 1), which the fixed-function float -> unorm conversion maps back to
+    // q (the multiplication by the rounded reciprocal is off by less than 2^-14 of a step).
+    if (packed) {
+        out += fmt::format("res = floor(res * {});\n", vec4_of([](u32 n) {
+                               return fmt::format("(1.0 / {}.0)", 1u << (8 - n));
+                           }));
+    }
+    out += fmt::format("color = res * {};\n",
+                       vec4_of([](u32 n) { return fmt::format("(1.0 / {}.0)", (1u << n) - 1); }));
+    out += "}\n";
+}
+
+void FragmentModule::WriteMetalIntegerOutputMerger() {
     using LogicOp = FramebufferRegs::LogicOp;
     using BlendEquation = FramebufferRegs::BlendEquation;
     using BlendFactor = FramebufferRegs::BlendFactor;
@@ -1556,9 +1870,12 @@ void FragmentModule::DefineExtensions() {
     if (config.framebuffer.requested_rgb_blend.RequiresMinMaxEmulation() ||
         config.framebuffer.requested_alpha_blend.RequiresMinMaxEmulation()) [[unlikely]] {
         if (profile.is_metal) {
-            // Programmable blending: SPIRV-Cross turns subpass inputs into [[color(0)]].
-            out += "#define destFactor subpassLoad(fb_color)\n";
-            use_framebuffer_fetch = true;
+            if (!metal_output_merger) {
+                // Programmable blending: SPIRV-Cross turns subpass inputs into [[color(0)]].
+                // (WriteMetalOutputMerger does its own blending, WriteBlending is not used.)
+                out += "#define destFactor subpassLoad(fb_color)\n";
+                use_framebuffer_fetch = true;
+            }
         } else if (profile.has_gl_ext_framebuffer_fetch) {
             out += "#extension GL_EXT_shader_framebuffer_fetch : enable\n";
             out += "#define destFactor color\n";
@@ -1715,11 +2032,21 @@ uvec2 DecodeShadow(uint pixel) {
 }
 )";
 
-    if (profile.is_metal) {
+    if (profile.is_metal && UseMetalIntegerMath()) {
         // Dot product of the Dot3 combiner operations.
         out += R"(
-int tev_dot3(ivec3 a, ivec3 b) {
+int tev_dot3_int(ivec3 a, ivec3 b) {
     ivec3 d = ((a * 2 - 255) * (b * 2 - 255) + 128) / 256;
+    return d.x + d.y + d.z;
+}
+)";
+    } else if (profile.is_metal) {
+        // Dot product of the Dot3 combiner operations (SwRenderer::ColorCombine) on
+        // integer-valued floats: the products are integers of magnitude <= 65025, the division by
+        // 256 is exact and trunc() rounds toward zero like the C++ integer division.
+        out += R"(
+float tev_dot3(vec3 a, vec3 b) {
+    vec3 d = trunc(((a * 2.0 - 255.0) * (b * 2.0 - 255.0) + 128.0) * (1.0 / 256.0));
     return d.x + d.y + d.z;
 }
 )";

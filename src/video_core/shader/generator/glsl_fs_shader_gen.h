@@ -43,6 +43,9 @@ private:
     /// buffer format, matching the software rasterizer bit for bit.
     void WriteMetalOutputMerger();
 
+    /// Metal: the same with int32 math (AZAHAR_MTL_EXP_INT_MERGE).
+    void WriteMetalIntegerOutputMerger();
+
     /// Metal: writes gl_FragDepth truncated to the depth buffer precision like the PICA.
     void WriteMetalDepthOutput();
 
@@ -90,10 +93,15 @@ private:
     void DefineProcTexSampler();
     void DefineTexUnitSampler(u32 i);
 
-    /// Metal: TEV combiner with the integer math of the PICA over `inputs`_1..3.
+    /// Metal: TEV combiner with the integer math of the PICA over `inputs`_1..3, computed exactly
+    /// with integer-valued floats. `type` is vec3 or float.
     void AppendMetalCombiner(Pica::TexturingRegs::TevStageConfig::Operation operation,
-                             std::string_view inputs, std::string_view int_type,
-                             std::string_view float_type);
+                             std::string_view inputs, std::string_view type);
+
+    /// Metal: the same with int32 math (AZAHAR_MTL_EXP_INT_MERGE).
+    void AppendMetalIntegerCombiner(Pica::TexturingRegs::TevStageConfig::Operation operation,
+                                    std::string_view inputs, std::string_view int_type,
+                                    std::string_view float_type);
 
     /// Metal: writes the border color / wrap mode emulation of a texture unit and returns the
     /// name of the coordinate its 2D lookup has to use.

@@ -9,11 +9,14 @@
 namespace Pica::Shader::Generator {
 
 /// Metal performance experiment toggles, read from the environment (value "1" enables them).
-/// They trade accuracy for speed and exist only to measure where the Metal backend spends time:
+/// They exist only to measure where the Metal backend spends time; all but INT_MERGE and
+/// PRECISE_MATH trade accuracy for speed:
 ///   AZAHAR_MTL_EXP_FAST_MATH       compile MSL with fast math
 ///   AZAHAR_MTL_EXP_FIXED_MERGER    fixed-function blending and depth instead of the shader
 ///                                  output merger (no framebuffer fetch, no depth truncation)
-///   AZAHAR_MTL_EXP_FLOAT_TEV       float TEV combiners (like OpenGL/Vulkan) instead of integer
+///   AZAHAR_MTL_EXP_FLOAT_TEV       float TEV combiners (like OpenGL/Vulkan) instead of exact ones
+///   AZAHAR_MTL_EXP_INT_MERGE       the previous int32 implementation of the exact TEV combiners
+///                                  and output merger (default: the same math with exact fp32)
 ///   AZAHAR_MTL_EXP_MAX_CONCURRENT  MTLDevice.shouldMaximizeConcurrentCompilation
 inline bool MetalExperiment(const char* name) {
     const char* value = std::getenv(name);
