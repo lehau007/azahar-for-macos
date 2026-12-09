@@ -63,6 +63,13 @@ std::mutex gpu_time_mutex;
 double gpu_busy_seconds = 0.0;
 double gpu_last_end = 0.0;
 
+} // Anonymous namespace
+
+double GpuBusySeconds() {
+    std::scoped_lock lock{gpu_time_mutex};
+    return gpu_busy_seconds;
+}
+
 /// Adds the GPU interval of a completed command buffer, minus its overlap with earlier ones.
 void AccountGpuTime(MTL::CommandBuffer* buffer) {
     const double start = buffer->GPUStartTime();
@@ -73,13 +80,6 @@ void AccountGpuTime(MTL::CommandBuffer* buffer) {
     std::scoped_lock lock{gpu_time_mutex};
     gpu_busy_seconds += std::max(0.0, end - std::max(start, gpu_last_end));
     gpu_last_end = std::max(gpu_last_end, end);
-}
-
-} // Anonymous namespace
-
-double GpuBusySeconds() {
-    std::scoped_lock lock{gpu_time_mutex};
-    return gpu_busy_seconds;
 }
 
 Scheduler::Scheduler(const Instance& instance_) : instance{instance_} {
