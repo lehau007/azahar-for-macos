@@ -212,8 +212,11 @@ FragmentModule::FragmentModule(const FSConfig& config_, const UserConfig& user_,
     DefineShadowHelpers();
     DefineLightingHelpers();
     DefineProcTexSampler();
-    for (u32 i = 0; i < 4; i++) {
-        DefineTexUnitSampler(i);
+    if (!msl) {
+        // MSL: only the ones the shader calls, see Generate.
+        for (u32 i = 0; i < 4; i++) {
+            DefineTexUnitSampler(i);
+        }
     }
 }
 
@@ -222,6 +225,15 @@ FragmentModule::~FragmentModule() = default;
 std::string FragmentModule::Generate() {
     WriteMain();
     if (msl) {
+        // The texture unit samplers the shader calls (their textures are not bound otherwise),
+        // after main: member functions of the shader struct can be called before their
+        // definition. Unused declarations cost compile time.
+        for (u32 i = 0; i < 4; i++) {
+            if (MSL::UsesIdentifier(out, fmt::format("sampleTexUnit{}", i))) {
+                out += '\n';
+                DefineTexUnitSampler(i);
+            }
+        }
         return WrapMsl();
     }
     return out;
@@ -313,9 +325,12 @@ std::string FragmentModule::WrapMsl() {
     // Members of the shader struct initialized by the entry point, in declaration order, and the
     // entry point parameters (same indices as the SPIRV-Cross translation of the GLSL shader,
     // see the binding table in renderer_metal/mtl_shader_util.h).
+    // Textures and samplers are references to the entry point parameters (combined samplers:
+    // to locals of the entry point, `samplers`), see msl_prelude.h.
     std::string members;
     std::string init;
     std::string params;
+    std::string samplers;
     const auto add_member = [&](std::string_view decl, std::string_view value) {
         members += fmt::format("{}\n", decl);
         init += fmt::format("{}{}", init.empty() ? "" : ", ", value);
@@ -325,7 +340,8 @@ std::string FragmentModule::WrapMsl() {
     };
     const auto add_sampler = [&](std::string_view type, std::string_view texture_type,
                                  std::string_view name, u32 index) {
-        add_member(fmt::format("{} {};", type, name), fmt::format("{{{0}, {0}Smplr}}", name));
+        add_member(fmt::format("thread {}& {};", type, name), fmt::format("{}_sampler", name));
+        samplers += fmt::format("    glsl::{0} {1}_sampler{{{1}, {1}Smplr}};\n", type, name);
         add_param(fmt::format("{} {} [[texture({})]]", texture_type, name, index));
         add_param(fmt::format("sampler {}Smplr [[sampler({})]]", name, index));
     };
@@ -347,12 +363,12 @@ std::string FragmentModule::WrapMsl() {
     if (uses("tex0")) {
         switch (config.texture.texture0_type.Value()) {
         case TextureType::Shadow2D:
-            add_member("usampler2D tex0;", "tex0");
+            add_member("thread usampler2D& tex0;", "tex0");
             add_param("texture2d<uint> tex0 [[texture(0)]]");
             break;
         case TextureType::ShadowCube:
             // Faces px, nx, py, ny, pz, nz at texture(0..5).
-            add_member("array<usampler2D, 6> tex0;", "tex0");
+            add_member("thread array<usampler2D, 6>& tex0;", "tex0");
             add_param("array<texture2d<uint>, 6> tex0 [[texture(0)]]");
             break;
         case TextureType::TextureCube:
@@ -379,7 +395,7 @@ std::string FragmentModule::WrapMsl() {
     }};
     for (const auto& [name, index] : luts) {
         if (uses(name)) {
-            add_member(fmt::format("samplerBuffer {};", name), name);
+            add_member(fmt::format("thread samplerBuffer& {};", name), name);
             add_param(fmt::format("texture_buffer<float> {} [[texture({})]]", name, index));
         }
     }
@@ -402,16 +418,18 @@ std::string FragmentModule::WrapMsl() {
     }
     const bool writes_depth = uses("gl_FragDepth");
 
-    std::string result{MSL::Prelude()};
-    result += MslLightSrcDef;
+    std::string result{MslLightSrcDef};
     result += uniform_struct;
     result += "\nnamespace glsl {\n\n";
     result += uniform_macros;
-    result += "\nstruct FragmentShader {\n";
+    result += MSL::AlwaysInlineBegin;
+    result += "struct FragmentShader {\n";
     result += members;
     result += "vec4 color = {};\nfloat gl_FragDepth = {};\n";
     result += body;
-    result += "\n};\n\n} // namespace glsl\n\n";
+    result += "\n};\n";
+    result += MSL::AlwaysInlineEnd;
+    result += "\n} // namespace glsl\n\n";
     result += "struct main0_out {\n    float4 color [[color(0)]];\n";
     if (writes_depth) {
         result += "    float gl_FragDepth [[depth(any)]];\n";
@@ -422,13 +440,14 @@ std::string FragmentModule::WrapMsl() {
         params = fmt::format("main0_in in [[stage_in]]{}{}", params.empty() ? "" : ", ", params);
     }
     result += fmt::format("fragment main0_out main0({}) {{\n", params);
+    result += samplers;
     result += fmt::format("    glsl::FragmentShader shader{{{}}};\n", init);
     result += "    shader.shader_main();\n    main0_out out = {};\n    out.color = shader.color;\n";
     if (writes_depth) {
         result += "    out.gl_FragDepth = shader.gl_FragDepth;\n";
     }
     result += "    return out;\n}\n";
-    return result;
+    return MSL::Prelude(body) + result;
 }
 
 std::string FragmentModule::IntMod(std::string_view a, std::string_view b) const {

@@ -841,7 +841,8 @@ private:
     }
 
     void Generate() {
-        if (sanitize_mul) {
+        // MSL: sanitize_mul is declared before the shader struct (MslSanitizeMul)
+        if (sanitize_mul && !msl) {
             shader.AddLine("vec4 sanitize_mul(vec4 lhs, vec4 rhs) {{");
             ++shader.scope;
             shader.AddLine("vec4 product = lhs * rhs;");
@@ -859,11 +860,23 @@ private:
         --shader.scope;
         shader.AddLine("}}\n");
 
-        // Add declarations for registers
-        shader.AddLine("bvec2 conditional_code = bvec2(false);");
-        shader.AddLine("ivec3 address_registers = ivec3(0);");
-        for (int i = 0; i < 16; ++i) {
-            shader.AddLine("vec4 reg_tmp{} = vec4(0.0, 0.0, 0.0, 1.0);", i);
+        // Add declarations for registers (MSL: members of the shader struct, initialized by
+        // exec_shader, see msl_prelude.h)
+        constexpr std::string_view conditional_code_init = "bvec2(false)";
+        constexpr std::string_view address_registers_init = "ivec3(0)";
+        constexpr std::string_view reg_tmp_init = "vec4(0.0, 0.0, 0.0, 1.0)";
+        if (msl) {
+            shader.AddLine("bvec2 conditional_code;");
+            shader.AddLine("ivec3 address_registers;");
+            for (int i = 0; i < 16; ++i) {
+                shader.AddLine("vec4 reg_tmp{};", i);
+            }
+        } else {
+            shader.AddLine("bvec2 conditional_code = {};", conditional_code_init);
+            shader.AddLine("ivec3 address_registers = {};", address_registers_init);
+            for (int i = 0; i < 16; ++i) {
+                shader.AddLine("vec4 reg_tmp{} = {};", i, reg_tmp_init);
+            }
         }
         shader.AddNewLine();
 
@@ -879,6 +892,13 @@ private:
         // Add the main entry point
         shader.AddLine("bool exec_shader() {{");
         ++shader.scope;
+        if (msl) {
+            shader.AddLine("conditional_code = {};", conditional_code_init);
+            shader.AddLine("address_registers = {};", address_registers_init);
+            for (int i = 0; i < 16; ++i) {
+                shader.AddLine("reg_tmp{} = {};", i, reg_tmp_init);
+            }
+        }
         CallSubroutine(GetSubroutine(main_offset, PROGRAM_END));
         --shader.scope;
         shader.AddLine("}}\n");
@@ -948,6 +968,14 @@ private:
 
     ShaderWriter shader;
 };
+
+std::string_view MslSanitizeMul() {
+    return R"(inline vec4 sanitize_mul(vec4 lhs, vec4 rhs) {
+    vec4 product = lhs * rhs;
+    return mix(product, mix(mix(vec4(0.0), product, isnan(rhs)), product, isnan(lhs)), isnan(product));
+}
+)";
+}
 
 std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData& swizzle_data,
                              u32 main_offset, const RegGetter& inputreg_getter,
