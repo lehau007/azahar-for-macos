@@ -219,3 +219,13 @@ Phase 4 (in progress):
   asynchronous `newLibrary`/`newRenderPipelineState`); deferred encoding on a recording thread
   with pipeline futures; fewer front-end steps (MSL directly from the generator or function
   constants for the merger fields); memoryless scratch depth.
+- Done (2026-12-09): asynchronous presentation (present thread, frame pool, `[t7win]`). 4x
+  424-428 fps against 432-434 for Vulkan.
+- Done (2026-12-09): fragment and vertex shaders written as MSL by the generators. This removes
+  glslang and SPIRV-Cross (about 5 ms per shader). The DPH decompiler bug is fixed.
+  - 4x: Metal 472-475 fps against 464-469 for Vulkan.
+  - Worst frame 38 ms against 41-43 ms for Vulkan.
+  - Shadow rendering fragment shaders still use glslang.
+  - A/B with `AZAHAR_MTL_EXP_GLSLANG=1`.
+- Next: asynchronous shader compilation for the cold cache (step 4), then deferred encoding
+  (step 5).
