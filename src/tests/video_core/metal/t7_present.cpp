@@ -12,10 +12,15 @@
 // framebuffer pixel (column 239 - y, row x). Layouts map each screen 1:1 or by integer factors
 // and presentation uses nearest filtering, so results are exact up to format expansion.
 
+#include <chrono>
 #include <memory>
+#include <thread>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 
 #include "common/settings.h"
 #include "core/core.h"
@@ -94,10 +99,62 @@ void SetLcdFramebuffer(Pica::PicaCore& pica, u32 index, PAddr addr1, PAddr addr2
     fb.stride = SCREEN_ROWS * Pica::BytesPerPixel(format);
 }
 
-/// Headless RendererMetal on top of an EmuEnv.
+template <typename Result = id, typename... Args>
+Result Send(void* object, const char* selector, Args... args) {
+    return reinterpret_cast<Result (*)(void*, SEL, Args...)>(objc_msgSend)(
+        object, sel_registerName(selector), args...);
+}
+
+/// Window backed by a CAMetalLayer that is not attached to any view (no AppKit window opens).
+/// macOS limits presentation to such a layer to the display refresh rate.
+class LayerWindow final : public Frontend::EmuWindow {
+public:
+    LayerWindow(u32 width, u32 height) {
+        window_info.type = Frontend::WindowSystemType::MacOS;
+        SetLayer(width, height);
+    }
+
+    /// Replaces the layer (the caller must then call RendererMetal::NotifySurfaceChanged).
+    void SetLayer(u32 width, u32 height) {
+        auto new_layer = Metal::Retain(CA::MetalLayer::layer());
+        const CGRect bounds{{0, 0}, {static_cast<CGFloat>(width), static_cast<CGFloat>(height)}};
+        Send<void>(new_layer.get(), "setBounds:", bounds);
+        new_layer->setDrawableSize(bounds.size);
+        layers.push_back(new_layer);
+        window_info.render_surface = new_layer.get();
+        UpdateCurrentFramebufferLayout(width, height);
+    }
+
+    void Resize(u32 width, u32 height) {
+        UpdateCurrentFramebufferLayout(width, height);
+    }
+
+    void PollEvents() override {}
+
+private:
+    /// Every layer ever used stays alive until the window is destroyed.
+    std::vector<Metal::Ref<CA::MetalLayer>> layers;
+};
+
+class ScopedAsyncPresentation {
+public:
+    explicit ScopedAsyncPresentation(bool enable)
+        : saved{Settings::values.async_presentation.GetValue()} {
+        Settings::values.async_presentation = enable;
+    }
+    ~ScopedAsyncPresentation() {
+        Settings::values.async_presentation = saved;
+    }
+
+private:
+    bool saved;
+};
+
+/// RendererMetal on top of an EmuEnv: headless by default, or presenting to `custom_window`.
 class PresentFixture {
 public:
-    explicit PresentFixture(u64 seed, u32 resolution_factor = 1, bool swap = false)
+    explicit PresentFixture(u64 seed, u32 resolution_factor = 1, bool swap = false,
+                            Frontend::EmuWindow* custom_window = nullptr)
         : settings{Settings::GraphicsAPI::Metal, resolution_factor}, present_settings{swap},
           env{seed} {
         // Fail cleanly (instead of crashing in unimplemented components) until the Metal
@@ -105,8 +162,9 @@ public:
         REQUIRE(Metal::Instance{}.IsValid());
         env.system.perf_stats = std::make_unique<Core::PerfStats>(0);
         custom_tex = std::make_unique<VideoCore::CustomTexManager>(env.system);
-        renderer = std::make_unique<Metal::RendererMetal>(env.system, env.memory, env.pica,
-                                                          *custom_tex, window, nullptr);
+        renderer = std::make_unique<Metal::RendererMetal>(
+            env.system, env.memory, env.pica, *custom_tex,
+            custom_window ? *custom_window : static_cast<Frontend::EmuWindow&>(window), nullptr);
         env.pica.BindRasterizer(renderer->Rasterizer());
     }
 
@@ -449,4 +507,200 @@ TEST_CASE("Presenting many frames keeps working", "[metal][t7]") {
         ExpectedScreenshot(layout, ReadScreen(env, TOP_ADDR, TOP_HEIGHT, GpuFormat::RGBA8),
                            ReadScreen(env, BOTTOM_ADDR, BOTTOM_HEIGHT, GpuFormat::RGB565));
     CheckScreenshot(CurrentTestName(), expected, actual, 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Presentation to a CAMetalLayer (RendererMetal window presentation contract), synchronous and
+// asynchronous (Settings::values.async_presentation).
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// Converts ReadLastPresentedFrame() output (BGRA) to RGBA with alpha 255.
+Image PresentedImage(Metal::RendererMetal& renderer) {
+    std::vector<u8> bgra;
+    u32 width = 0;
+    u32 height = 0;
+    REQUIRE(renderer.ReadLastPresentedFrame(bgra, width, height));
+    REQUIRE(bgra.size() == static_cast<std::size_t>(width) * height * 4);
+    Image image{width, height, std::vector<u8>(bgra.size())};
+    for (std::size_t i = 0; i < bgra.size(); i += 4) {
+        image.rgba[i + 0] = bgra[i + 2];
+        image.rgba[i + 1] = bgra[i + 1];
+        image.rgba[i + 2] = bgra[i + 0];
+        image.rgba[i + 3] = 255;
+    }
+    return image;
+}
+
+const char* PresentMode(bool async) {
+    return async ? "async" : "sync";
+}
+
+} // Anonymous namespace
+
+TEST_CASE("Window presentation shows every frame and ends on the latest", "[metal][t7][t7win]") {
+    REQUIRE_METAL_DEVICE();
+    const bool async = GENERATE(false, true);
+    INFO(PresentMode(async));
+    ScopedAsyncPresentation async_setting{async};
+    LayerWindow window{400, 480};
+    PresentFixture fixture{41, 1, false, &window};
+    auto& env = fixture.env;
+    // The two top buffers have different (random) contents.
+    SetLcdFramebuffer(env.pica, 0, TOP_ADDR, TOP_ADDR_2, TOP_HEIGHT, GpuFormat::RGBA8);
+    SetLcdFramebuffer(env.pica, 1, BOTTOM_ADDR, BOTTOM_ADDR, BOTTOM_HEIGHT, GpuFormat::RGB565);
+    constexpr u32 FRAMES = 30;
+    for (u32 frame = 0; frame < FRAMES; ++frame) {
+        Metal::AutoreleasePool pool;
+        env.pica.regs.framebuffer_config[0].active_fb = frame % 2;
+        fixture.renderer->PresentFrame();
+    }
+    fixture.renderer->WaitPresentIdle();
+    CHECK(fixture.renderer->PresentedFrameCount() == FRAMES);
+
+    // The last frame showed the second top buffer.
+    const Image actual = PresentedImage(*fixture.renderer);
+    const auto layout = window.GetFramebufferLayout();
+    const Image expected =
+        ExpectedScreenshot(layout, ReadScreen(env, TOP_ADDR_2, TOP_HEIGHT, GpuFormat::RGBA8),
+                           ReadScreen(env, BOTTOM_ADDR, BOTTOM_HEIGHT, GpuFormat::RGB565));
+    CheckScreenshot(fmt::format("{}_{}", CurrentTestName(), PresentMode(async)), expected, actual,
+                    1);
+}
+
+TEST_CASE("Screenshots are exact while presenting to a window", "[metal][t7][t7win]") {
+    REQUIRE_METAL_DEVICE();
+    const bool async = GENERATE(false, true);
+    INFO(PresentMode(async));
+    ScopedAsyncPresentation async_setting{async};
+    LayerWindow window{400, 480};
+    PresentFixture fixture{43, 1, false, &window};
+    auto& env = fixture.env;
+    SetLcdFramebuffer(env.pica, 0, TOP_ADDR, TOP_ADDR, TOP_HEIGHT, GpuFormat::RGB8);
+    SetLcdFramebuffer(env.pica, 1, BOTTOM_ADDR, BOTTOM_ADDR, BOTTOM_HEIGHT, GpuFormat::RGBA8);
+    for (u32 frame = 0; frame < 5; ++frame) {
+        Metal::AutoreleasePool pool;
+        fixture.renderer->PresentFrame();
+    }
+    // A screenshot layout different from the window's.
+    const auto layout = Layout::DefaultFrameLayout(800, 960, false, false);
+    const Image actual = fixture.Screenshot(layout);
+    const Image expected =
+        ExpectedScreenshot(layout, ReadScreen(env, TOP_ADDR, TOP_HEIGHT, GpuFormat::RGB8),
+                           ReadScreen(env, BOTTOM_ADDR, BOTTOM_HEIGHT, GpuFormat::RGBA8));
+    CheckScreenshot(fmt::format("{}_{}", CurrentTestName(), PresentMode(async)), expected, actual,
+                    0);
+    fixture.renderer->WaitPresentIdle();
+    CHECK(fixture.renderer->PresentedFrameCount() == 6);
+}
+
+TEST_CASE("Window resize and surface change while presenting", "[metal][t7][t7win]") {
+    REQUIRE_METAL_DEVICE();
+    const bool async = GENERATE(false, true);
+    INFO(PresentMode(async));
+    ScopedAsyncPresentation async_setting{async};
+    LayerWindow window{400, 480};
+    PresentFixture fixture{47, 1, false, &window};
+    auto& env = fixture.env;
+    SetLcdFramebuffer(env.pica, 0, TOP_ADDR, TOP_ADDR, TOP_HEIGHT, GpuFormat::RGBA8);
+    SetLcdFramebuffer(env.pica, 1, BOTTOM_ADDR, BOTTOM_ADDR, BOTTOM_HEIGHT, GpuFormat::RGBA8);
+    const auto present = [&](u32 frames) {
+        for (u32 frame = 0; frame < frames; ++frame) {
+            Metal::AutoreleasePool pool;
+            fixture.renderer->PresentFrame();
+        }
+    };
+    const auto check_latest = [&](std::string_view step) {
+        fixture.renderer->WaitPresentIdle();
+        const auto layout = window.GetFramebufferLayout();
+        const Image actual = PresentedImage(*fixture.renderer);
+        const Image expected =
+            ExpectedScreenshot(layout, ReadScreen(env, TOP_ADDR, TOP_HEIGHT, GpuFormat::RGBA8),
+                               ReadScreen(env, BOTTOM_ADDR, BOTTOM_HEIGHT, GpuFormat::RGBA8));
+        CheckScreenshot(fmt::format("{}_{}_{}", CurrentTestName(), PresentMode(async), step),
+                        expected, actual, 0);
+    };
+
+    present(5);
+    check_latest("initial");
+
+    // Larger window: frames are rendered for the new layout.
+    window.Resize(800, 960);
+    present(5);
+    check_latest("resized");
+
+    // New layer (e.g. the frontend recreated its view).
+    window.SetLayer(640, 480);
+    fixture.renderer->NotifySurfaceChanged(false);
+    present(5);
+    check_latest("new_layer");
+
+    CHECK(fixture.renderer->PresentedFrameCount() == 15);
+}
+
+TEST_CASE("Destroying the renderer with frames still being presented", "[metal][t7][t7win]") {
+    REQUIRE_METAL_DEVICE();
+    const bool async = GENERATE(false, true);
+    INFO(PresentMode(async));
+    ScopedAsyncPresentation async_setting{async};
+    // Several renderers in a row, each destroyed right after queueing frames. Must neither hang
+    // nor crash (the test runner's timeout catches hangs).
+    for (u32 i = 0; i < 4; ++i) {
+        LayerWindow window{400, 480};
+        PresentFixture fixture{53 + i, 1, false, &window};
+        SetLcdFramebuffer(fixture.env.pica, 0, TOP_ADDR, TOP_ADDR, TOP_HEIGHT, GpuFormat::RGBA8);
+        SetLcdFramebuffer(fixture.env.pica, 1, BOTTOM_ADDR, BOTTOM_ADDR, BOTTOM_HEIGHT,
+                          GpuFormat::RGBA8);
+        for (u32 frame = 0; frame < 8; ++frame) {
+            Metal::AutoreleasePool pool;
+            fixture.renderer->PresentFrame();
+        }
+        CHECK(fixture.renderer->PresentedFrameCount() <= 8);
+    }
+}
+
+TEST_CASE("Asynchronous presentation overlaps the emulation thread", "[metal][t7][t7win]") {
+    REQUIRE_METAL_DEVICE();
+    // The layer is not on screen, so macOS paces its presents to the display refresh rate. With
+    // asynchronous presentation, PresentFrame() only waits when every presentation frame is
+    // queued: a burst of frames separated by idle time (the emulator running the next frame)
+    // must not wait for the display, unlike synchronous presentation.
+    const auto run = [](bool async) {
+        ScopedAsyncPresentation async_setting{async};
+        LayerWindow window{400, 480};
+        PresentFixture fixture{59, 1, false, &window};
+        SetLcdFramebuffer(fixture.env.pica, 0, TOP_ADDR, TOP_ADDR, TOP_HEIGHT, GpuFormat::RGBA8);
+        SetLcdFramebuffer(fixture.env.pica, 1, BOTTOM_ADDR, BOTTOM_ADDR, BOTTOM_HEIGHT,
+                          GpuFormat::RGBA8);
+        // Warm up (pipelines, first drawables).
+        for (u32 frame = 0; frame < 5; ++frame) {
+            Metal::AutoreleasePool pool;
+            fixture.renderer->PresentFrame();
+        }
+        fixture.renderer->WaitPresentIdle();
+        // 20 rounds: two back-to-back frames, then 50 ms of "emulation".
+        double longest = 0.0;
+        for (u32 round = 0; round < 20; ++round) {
+            for (u32 frame = 0; frame < 2; ++frame) {
+                Metal::AutoreleasePool pool;
+                const auto start = std::chrono::steady_clock::now();
+                fixture.renderer->PresentFrame();
+                const std::chrono::duration<double> elapsed =
+                    std::chrono::steady_clock::now() - start;
+                longest = std::max(longest, elapsed.count());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        fixture.renderer->WaitPresentIdle();
+        CHECK(fixture.renderer->PresentedFrameCount() == 45);
+        return longest;
+    };
+    const double sync_longest = run(false);
+    const double async_longest = run(true);
+    INFO("longest PresentFrame(): sync " << sync_longest * 1000.0 << " ms, async "
+                                         << async_longest * 1000.0 << " ms");
+    // A present after an idle period finds a free frame: it must cost a few milliseconds at
+    // most, far less than one display refresh interval (8.3 ms at 120 Hz, 16.7 ms at 60 Hz).
+    CHECK(async_longest < 0.004);
 }

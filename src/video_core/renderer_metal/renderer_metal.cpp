@@ -832,6 +832,20 @@ void RendererMetal::LimitFramesAheadOfGpu() {
     previous_game_frame_tick = scheduler.CurrentTick() - 1;
 }
 
+// Stubs of the window presentation contract (renderer_metal.h), to be implemented.
+u64 RendererMetal::PresentedFrameCount() const {
+    return 0;
+}
+
+void RendererMetal::WaitPresentIdle() {}
+
+bool RendererMetal::ReadLastPresentedFrame(std::vector<u8>& bgra, u32& width, u32& height) {
+    bgra.clear();
+    width = 0;
+    height = 0;
+    return false;
+}
+
 void RendererMetal::NotifySurfaceChanged(bool second) {
     if (second) {
         if (second_window) {

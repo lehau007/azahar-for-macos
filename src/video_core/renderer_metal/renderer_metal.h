@@ -6,6 +6,7 @@
 
 #include <array>
 #include <memory>
+#include <vector>
 #include "common/math_util.h"
 #include "common/settings.h"
 #include "common/vector_math.h"
@@ -83,6 +84,25 @@ public:
     /// the layout; the callback argument is false (rows are not flipped).
     void PresentFrame();
     void TryPresent(int timeout_ms, bool is_secondary) override {}
+
+    // Window presentation contract (tests, src/tests/video_core/metal/t7_present.cpp):
+    //  - Every PresentFrame() with a CAMetalLayer renders the window layout into a presentation
+    //    frame and presents it; no frame is dropped (same as the Vulkan backend).
+    //  - With Settings::values.async_presentation (default on) the drawable is acquired and
+    //    presented on a separate thread, so PresentFrame() does not wait for a drawable unless
+    //    every presentation frame is still queued. Without it, presentation happens in
+    //    PresentFrame().
+
+    /// Number of frames presented to the main window so far (drawable presentation committed).
+    [[nodiscard]] u64 PresentedFrameCount() const;
+
+    /// Blocks until every frame handed to the main window has been presented.
+    void WaitPresentIdle();
+
+    /// Reads back the image of the last frame presented to the main window, as rendered for the
+    /// window layout: width * height pixels, 4 bytes each in B, G, R, A order, row 0 at the top.
+    /// Returns false if no frame has been presented yet. Waits for presentation to be idle.
+    [[nodiscard]] bool ReadLastPresentedFrame(std::vector<u8>& bgra, u32& width, u32& height);
 
 protected:
     void LimitFramesAheadOfGpu() override;
