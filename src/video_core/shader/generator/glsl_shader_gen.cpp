@@ -410,9 +410,9 @@ constexpr std::array<Varying, 7> Varyings{{
 }};
 
 /// MSL: the vertex uniform blocks with the std140 layout of the GLSL ones (GLSL bools are uints)
-/// and, in namespace glsl, the EPSILON_Z constant and the macros naming the members of the
-/// anonymous vs_data block.
-std::string MslVertexDeclarations(bool snap_vertices, bool pica_uniforms) {
+/// and, in namespace glsl, the EPSILON_Z constant, the macros naming the members of the
+/// anonymous vs_data block, sanitize_mul if `sanitize_mul` and the start of the shader struct.
+std::string MslVertexDeclarations(bool snap_vertices, bool pica_uniforms, bool sanitize_mul) {
     std::vector<std::pair<std::string_view, std::string_view>> vs_data{
         {"uint", "enable_clip1"},
         {"uint", "flip_viewport"},
@@ -449,19 +449,25 @@ std::string MslVertexDeclarations(bool snap_vertices, bool pica_uniforms) {
     for (const auto& [type, name] : vs_data) {
         out += fmt::format("#define {0} vs_uniforms.{0}\n", name);
     }
-    out += "\nstruct VertexShader {\n";
+    out += '\n';
+    if (sanitize_mul) {
+        out += MslSanitizeMul();
+    }
+    out += MSL::AlwaysInlineBegin;
+    out += "struct VertexShader {\n";
     return out;
 }
 
-/// MSL: members of the shader struct holding the outputs.
+/// MSL: members of the shader struct holding the outputs. Not initialized (see msl_prelude.h):
+/// shader_main writes all of them.
 std::string MslVertexOutputMembers(bool use_clip_planes) {
     std::string out;
     for (const Varying& varying : Varyings) {
-        out += fmt::format("{} {} = {{}};\n", varying.glsl_type, varying.name);
+        out += fmt::format("{} {};\n", varying.glsl_type, varying.name);
     }
-    out += "vec4 gl_Position = {};\n";
+    out += "vec4 gl_Position;\n";
     if (use_clip_planes) {
-        out += "float gl_ClipDistance[2] = {};\n";
+        out += "float gl_ClipDistance[2];\n";
     }
     return out;
 }
@@ -483,7 +489,9 @@ std::string MslVertexHelpers(bool snap_vertices) {
 std::string MslVertexEntryPoint(bool use_clip_planes,
                                 const std::vector<std::tuple<std::string, std::string, u32>>& inputs,
                                 std::string_view buffers, std::string_view init) {
-    std::string out = "};\n\n} // namespace glsl\n\nstruct main0_out {\n";
+    std::string out = "};\n";
+    out += MSL::AlwaysInlineEnd;
+    out += "\n} // namespace glsl\n\nstruct main0_out {\n";
     for (const Varying& varying : Varyings) {
         out += fmt::format("    {} {} [[user(locn{})]];\n", varying.msl_type, varying.name,
                            varying.location);
@@ -523,8 +531,7 @@ std::string MslVertexEntryPoint(bool use_clip_planes,
 } // Anonymous namespace
 
 std::string GenerateTrivialVertexShaderMSL(bool use_clip_planes, bool snap_vertices) {
-    std::string out{MSL::Prelude()};
-    out += MslVertexDeclarations(snap_vertices, false);
+    std::string out = MslVertexDeclarations(snap_vertices, false, false);
     out += "constant vs_data& vs_uniforms;\n";
     const std::vector<std::tuple<std::string, std::string, u32>> inputs{
         {"float4", "vert_position", ATTRIBUTE_POSITION},
@@ -545,7 +552,7 @@ std::string GenerateTrivialVertexShaderMSL(bool use_clip_planes, bool snap_verti
     out += TrivialVertexMainBody(use_clip_planes, snap_vertices);
     out += MslVertexEntryPoint(use_clip_planes, inputs, "constant vs_data& vs_uniforms [[buffer(1)]]",
                                "vs_uniforms");
-    return out;
+    return MSL::Prelude(out) + out;
 }
 
 std::string GenerateVertexShaderMSL(const ShaderSetup& setup, const PicaVSConfig& config,
@@ -571,8 +578,7 @@ std::string GenerateVertexShaderMSL(const ShaderSetup& setup, const PicaVSConfig
         return "";
     }
 
-    std::string out{MSL::Prelude()};
-    out += MslVertexDeclarations(extra.snap_vertices, true);
+    std::string out = MslVertexDeclarations(extra.snap_vertices, true, extra.sanitize_mul);
     out += "constant vs_pica_data& uniforms;\nconstant vs_data& vs_uniforms;\n";
     std::vector<std::tuple<std::string, std::string, u32>> inputs;
     for (u32 i = 0; i < used_regs.size(); ++i) {
@@ -586,13 +592,14 @@ std::string GenerateVertexShaderMSL(const ShaderSetup& setup, const PicaVSConfig
         }
     }
     out += MslVertexOutputMembers(extra.use_clip_planes);
+    // Written by shader_main before they are read (VertexMainBody).
     for (u32 i = 0; i < used_regs.size(); ++i) {
         if (used_regs[i]) {
-            out += fmt::format("vec4 vs_in_reg{} = {{}};\n", i);
+            out += fmt::format("vec4 vs_in_reg{};\n", i);
         }
     }
     for (u32 i = 0; i < config.state.num_outputs; ++i) {
-        out += fmt::format("vec4 vs_out_attr{} = {{}};\n", i);
+        out += fmt::format("vec4 vs_out_attr{};\n", i);
     }
     out += MslVertexHelpers(extra.snap_vertices);
     out += VertexEmitFunctions(config, extra);
@@ -603,7 +610,7 @@ std::string GenerateVertexShaderMSL(const ShaderSetup& setup, const PicaVSConfig
                                "constant vs_pica_data& uniforms [[buffer(0)]], "
                                "constant vs_data& vs_uniforms [[buffer(1)]]",
                                "uniforms, vs_uniforms");
-    return out;
+    return MSL::Prelude(out) + out;
 }
 
 static std::string GetGSCommonSource(const PicaGSConfigState& state,
