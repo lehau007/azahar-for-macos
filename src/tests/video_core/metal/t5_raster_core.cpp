@@ -16,8 +16,10 @@
 // test also checks that the Metal backend loads the existing framebuffer before drawing.
 
 #include <array>
+#include <random>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 #include <fmt/format.h>
 
 #include "tests/video_core/metal/harness.h"
@@ -634,6 +636,62 @@ TEST_CASE("Blend equations and factors", "[metal][t5][t5core]") {
     // Destination: random seeded VRAM.
     CheckFramebufferScenario(name, fb, Passes(fb, {{GradientQuad(RAINBOW), tweak}}),
                              ColorTolerance(format));
+}
+
+TEST_CASE("Blending of flat colors is exact", "[metal][t5][t5core][t5blend]") {
+    REQUIRE_METAL_DEVICE();
+    // The PICA output merger blends 8-bit integers: (src * sf op dst * df) / 255, truncated and
+    // clamped, then truncated to the color format. With a flat source color and no interpolation
+    // the result is fully determined, so it must match the software rasterizer exactly.
+    // 64 random blend configurations per batch, one 8x8 tile each, over random destination bits.
+    const ColorFormat format = GENERATE(ColorFormat::RGBA8, ColorFormat::RGB8, ColorFormat::RGB565,
+                                        ColorFormat::RGB5A1, ColorFormat::RGBA4);
+    const u32 batch = GENERATE(range(0u, 4u));
+    INFO(Name(format) << " batch " << batch);
+    FramebufferSetup fb{};
+    fb.color_format = format;
+    std::mt19937 rng{0xB1E0 + batch * 16 + static_cast<u32>(format)};
+    struct Tile {
+        u32 eq_rgb, eq_a, src_rgb, dst_rgb, src_a, dst_a, blend_const;
+        Common::Vec4f color;
+    };
+    std::vector<Tile> tiles;
+    for (u32 i = 0; i < 64; ++i) {
+        tiles.push_back({
+            .eq_rgb = static_cast<u32>(rng() % 5),
+            .eq_a = static_cast<u32>(rng() % 5),
+            .src_rgb = static_cast<u32>(rng() % 15),
+            .dst_rgb = static_cast<u32>(rng() % 15),
+            .src_a = static_cast<u32>(rng() % 15),
+            .dst_a = static_cast<u32>(rng() % 15),
+            .blend_const = static_cast<u32>(rng()),
+            .color = {(rng() % 256) / 255.f, (rng() % 256) / 255.f, (rng() % 256) / 255.f,
+                      (rng() % 256) / 255.f},
+        });
+    }
+    const auto scenario = [&](EmuEnv& env, Backend& backend) {
+        for (u32 i = 0; i < 64; ++i) {
+            const Tile& t = tiles[i];
+            const u32 x = (i % 8) * 8;
+            const u32 y = (i / 8) * 8;
+            DrawWithDefaultState(
+                env, backend, fb, PixelRect(fb, x, y, x + 8, y + 8, t.color),
+                [&t](Pica::RegsInternal& regs) {
+                    auto& om = regs.framebuffer.output_merger;
+                    om.alphablend_enable.Assign(1);
+                    om.alpha_blending.blend_equation_rgb.Assign(
+                        static_cast<BlendEquation>(t.eq_rgb));
+                    om.alpha_blending.blend_equation_a.Assign(static_cast<BlendEquation>(t.eq_a));
+                    om.alpha_blending.factor_source_rgb.Assign(static_cast<BlendFactor>(t.src_rgb));
+                    om.alpha_blending.factor_dest_rgb.Assign(static_cast<BlendFactor>(t.dst_rgb));
+                    om.alpha_blending.factor_source_a.Assign(static_cast<BlendFactor>(t.src_a));
+                    om.alpha_blending.factor_dest_a.Assign(static_cast<BlendFactor>(t.dst_a));
+                    om.blend_const.raw = t.blend_const;
+                });
+        }
+    };
+    CheckFramebufferScenario(fmt::format("{}_{}_{}", CurrentTestName(), Name(format), batch), fb,
+                             scenario, EXACT);
 }
 
 TEST_CASE("Logic ops", "[metal][t5][t5core]") {
