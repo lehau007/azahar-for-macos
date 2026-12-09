@@ -679,8 +679,10 @@ TEST_CASE("Asynchronous presentation overlaps the emulation thread", "[metal][t7
             fixture.renderer->PresentFrame();
         }
         fixture.renderer->WaitPresentIdle();
-        // 20 rounds: two back-to-back frames, then 50 ms of "emulation".
-        double longest = 0.0;
+        // 20 rounds: two back-to-back frames, then 50 ms of "emulation". Returns the total time
+        // spent in the 40 timed PresentFrame() calls (a total, not a maximum: a single call can
+        // be delayed by OS scheduling).
+        double total = 0.0;
         for (u32 round = 0; round < 20; ++round) {
             for (u32 frame = 0; frame < 2; ++frame) {
                 Metal::AutoreleasePool pool;
@@ -688,19 +690,21 @@ TEST_CASE("Asynchronous presentation overlaps the emulation thread", "[metal][t7
                 fixture.renderer->PresentFrame();
                 const std::chrono::duration<double> elapsed =
                     std::chrono::steady_clock::now() - start;
-                longest = std::max(longest, elapsed.count());
+                total += elapsed.count();
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         fixture.renderer->WaitPresentIdle();
         CHECK(fixture.renderer->PresentedFrameCount() == 45);
-        return longest;
+        return total;
     };
-    const double sync_longest = run(false);
-    const double async_longest = run(true);
-    INFO("longest PresentFrame(): sync " << sync_longest * 1000.0 << " ms, async "
-                                         << async_longest * 1000.0 << " ms");
-    // A present after an idle period finds a free frame: it must cost a few milliseconds at
-    // most, far less than one display refresh interval (8.3 ms at 120 Hz, 16.7 ms at 60 Hz).
-    CHECK(async_longest < 0.004);
+    const double sync_total = run(false);
+    const double async_total = run(true);
+    INFO("40 PresentFrame() calls: sync " << sync_total * 1000.0 << " ms, async "
+                                          << async_total * 1000.0 << " ms");
+    // Synchronous presentation waits about one display refresh interval (8.3 ms at 120 Hz,
+    // 16.7 ms at 60 Hz) for the second frame of every pair. Asynchronous presentation always
+    // finds a free frame: about 1 ms per call at most.
+    CHECK(async_total < 0.040);
+    CHECK(async_total * 3.0 < sync_total);
 }
