@@ -15,8 +15,12 @@ Instance::Instance() {
         LOG_CRITICAL(Render, "No Metal device available");
         return;
     }
-    if (Pica::Shader::Generator::MetalExperiment("AZAHAR_MTL_EXP_MAX_CONCURRENT")) {
-        device->setShouldMaximizeConcurrentCompilation(true);
+    // More compiler threads: with the shader and pipeline workers several compilations run at
+    // once, and with a cold macOS shader cache this halves the worst frames (BENCHMARK.md).
+    if (!Pica::Shader::Generator::MetalExperiment("AZAHAR_MTL_EXP_NO_MAX_CONCURRENT")) {
+        if (__builtin_available(macOS 13.3, iOS 16.4, *)) {
+            device->setShouldMaximizeConcurrentCompilation(true);
+        }
     }
     queue = Adopt(device->newCommandQueue());
     if (!queue) {
