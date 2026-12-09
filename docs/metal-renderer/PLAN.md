@@ -231,3 +231,10 @@ Phase 4 (in progress):
   (step 5), `[t9]`. Cold cache 1x: 404-407 fps, worst frame 527-531 ms, against 294-295 fps and
   941-950 ms for Vulkan. Warm 4x unchanged (GPU bound), images identical. A/B with
   `AZAHAR_MTL_EXP_SYNC_RECORD=1` (`BENCHMARK.md`).
+- Qt smoke test (2026-12-09, after compile workers and deferred encoding):
+  - Setup: Pokemon Ultra Sun on Metal with asynchronous presentation, redirected XDG dirs.
+  - The game boots.
+  - `sample` shows the MetalRecord thread encoding draws and committing.
+  - It shows 5 + 5 compile workers.
+  - It shows the present threads calling `nextDrawable`/`presentDrawable`.
+  - Not checked visually: the session has no screen recording permission.
