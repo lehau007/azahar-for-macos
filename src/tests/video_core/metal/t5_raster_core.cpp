@@ -16,6 +16,9 @@
 // test also checks that the Metal backend loads the existing framebuffer before drawing.
 
 #include <array>
+#include <cstdlib>
+#include <optional>
+#include <string>
 #include <random>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -692,6 +695,73 @@ TEST_CASE("Blending of flat colors is exact", "[metal][t5][t5core][t5blend]") {
     };
     CheckFramebufferScenario(fmt::format("{}_{}_{}", CurrentTestName(), Name(format), batch), fb,
                              scenario, EXACT);
+}
+
+namespace {
+
+/// Makes the Metal texture runtime use its fallback for GPUs without packed 16-bit formats
+/// (RGBA8 storage for RGB565 / RGB5A1 / RGBA4, as on Intel and AMD Macs) for the backends
+/// created during its lifetime. Read once per TextureRuntime.
+class ScopedNoPacked16 {
+public:
+    explicit ScopedNoPacked16(bool enable) {
+        if (const char* previous = std::getenv(VARIABLE)) {
+            saved = previous;
+        }
+        if (enable) {
+            setenv(VARIABLE, "1", 1);
+        } else {
+            unsetenv(VARIABLE);
+        }
+    }
+    ~ScopedNoPacked16() {
+        if (saved) {
+            setenv(VARIABLE, saved->c_str(), 1);
+        } else {
+            unsetenv(VARIABLE);
+        }
+    }
+    ScopedNoPacked16(const ScopedNoPacked16&) = delete;
+    ScopedNoPacked16& operator=(const ScopedNoPacked16&) = delete;
+
+private:
+    static constexpr const char* VARIABLE = "AZAHAR_MTL_TEST_NO_PACKED16";
+    std::optional<std::string> saved;
+};
+
+} // Anonymous namespace
+
+TEST_CASE("Blending reads the destination alpha of 16-bit formats", "[metal][t5][t5core]") {
+    REQUIRE_METAL_DEVICE();
+    // The first pass writes a translucent color without blending: RGB565 has no alpha bits, so
+    // the PICA reads the destination alpha back as 255 in the second pass. Without packed 16-bit
+    // formats the Metal texture is RGBA8 and keeps the written alpha, which must be ignored.
+    const ColorFormat format = GENERATE(ColorFormat::RGB565, ColorFormat::RGB5A1,
+                                        ColorFormat::RGBA4);
+    const bool fallback = GENERATE(false, true);
+    const std::string name = fmt::format("{}_{}_{}", CurrentTestName(), Name(format),
+                                         fallback ? "rgba8_fallback" : "native");
+    INFO(name);
+    const ScopedNoPacked16 no_packed16{fallback};
+    FramebufferSetup fb{};
+    fb.color_format = format;
+    const auto first = [](Pica::RegsInternal&) {};
+    const auto second = [](Pica::RegsInternal& regs) {
+        auto& om = regs.framebuffer.output_merger;
+        om.alphablend_enable.Assign(1);
+        om.alpha_blending.blend_equation_rgb.Assign(BlendEquation::Add);
+        om.alpha_blending.blend_equation_a.Assign(BlendEquation::Add);
+        om.alpha_blending.factor_source_rgb.Assign(BlendFactor::DestAlpha);
+        om.alpha_blending.factor_dest_rgb.Assign(BlendFactor::OneMinusDestAlpha);
+        om.alpha_blending.factor_source_a.Assign(BlendFactor::One);
+        om.alpha_blending.factor_dest_a.Assign(BlendFactor::Zero);
+    };
+    const Common::Vec4f translucent{40.f / 255.f, 200.f / 255.f, 120.f / 255.f, 64.f / 255.f};
+    const Common::Vec4f opaque{230.f / 255.f, 20.f / 255.f, 160.f / 255.f, 1.f};
+    CheckFramebufferScenario(name, fb,
+                             Passes(fb, {{FullScreenQuad(translucent), first},
+                                         {FullScreenQuad(opaque), second}}),
+                             EXACT);
 }
 
 TEST_CASE("Logic ops", "[metal][t5][t5core]") {
